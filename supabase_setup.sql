@@ -568,9 +568,12 @@ CREATE TRIGGER kintai_compute_work_min
 --       画面は public の submit / approve / return_kintai_closing を rpc で呼ぶ
 --     ・新しいテーブル・自動採番・関数から PUBLIC・anon の権限を外す（service_role は Supabase の既定のまま）
 --     ・トリガーは名前の順で動くため、kintai_compute_work_min（13.）より先に締めを確かめる
+--     ・提出の Slack 通知は Edge Function closing-notify が送り、通知した提出の submitted_at を
+--       slack_notified_submitted_at に残す（submitted_at と同じなら通知済。再提出で自動的に未通知に戻る）
 --     既存環境への初回反映・確認・戻し方は
 --     supabase/migrations/20261119_kintai_closing.sql と
---     supabase/migrations/20261119_kintai_closing_no_withdraw.sql（取り下げをなくす）を参照
+--     supabase/migrations/20261119_kintai_closing_no_withdraw.sql（取り下げをなくす）と
+--     supabase/migrations/20261126_kintai_closing_slack_notify.sql（Slack 通知の列）を参照
 --     （エラーの名前の一覧も移行 SQL の冒頭にある）
 -- ============================================================
 BEGIN;
@@ -594,6 +597,7 @@ CREATE TABLE IF NOT EXISTS public.kintai_closing (
   returned_at    timestamptz,                  -- 差し戻しの日時
   returned_by    uuid,                         -- 差し戻した人
   withdrawn_at   timestamptz,                  -- 取り下げの日時（2026-11-19 に取り下げをなくした。以降は入らない）
+  slack_notified_submitted_at timestamptz,     -- Slack に通知した提出の submitted_at（closing-notify が書く）
   created_at     timestamptz NOT NULL DEFAULT now(),
   updated_at     timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT kintai_closing_pkey           PRIMARY KEY (id),
@@ -610,6 +614,11 @@ CREATE TABLE IF NOT EXISTS public.kintai_closing (
   CONSTRAINT kintai_closing_approved_chk
     CHECK (status <> 'approved' OR (approved_at IS NOT NULL AND rate > 0 AND amount >= 0))
 );
+
+-- テーブルがすでにある環境（2026-11-26 より前に作った）でも、Slack 通知の列ができるように
+ALTER TABLE public.kintai_closing ADD COLUMN IF NOT EXISTS slack_notified_submitted_at timestamptz;
+COMMENT ON COLUMN public.kintai_closing.slack_notified_submitted_at IS
+  'Slack に通知した提出の submitted_at。submitted_at と同じなら今の提出は通知済（Edge Function closing-notify が書く）';
 
 ALTER TABLE public.kintai_closing ENABLE ROW LEVEL SECURITY;
 
