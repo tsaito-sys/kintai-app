@@ -2799,6 +2799,33 @@ ${escHtml(r.memo || '')}</textarea></td>
     return '取り込み失敗: ' + (error?.message || '');
   }
 
+  // ─── 請求書の整数計算（小数の誤差で1円ずれないように） ─────────
+  // 入力欄の文字列を 分子/分母（BigInt）に直す。"0.29" → 29/100。空や読めない値は 0
+  function parseDecimal(str) {
+    const m = /^(-?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(String(str ?? '').trim());
+    if (!m || (m[2] === '' && (m[3] ?? '') === '')) return { n: 0n, d: 1n };
+    const frac = m[3] ?? '';
+    const exp  = Number(m[4] ?? 0) - frac.length;
+    if (Math.abs(exp) > 30) return { n: 0n, d: 1n };
+    let n = BigInt((m[2] || '0') + frac);
+    if (m[1] === '-') n = -n;
+    return exp >= 0 ? { n: n * 10n ** BigInt(exp), d: 1n } : { n, d: 10n ** BigInt(-exp) };
+  }
+  // 切り捨ての割り算（負の数は Math.floor と同じく小さい方へ）
+  function floorDivBig(a, b) {
+    const q = a / b;
+    return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  // floor(a × b ÷ extraDen)。a・b は入力欄の文字列
+  function mulFloor(a, b, extraDen = 1n) {
+    const x = parseDecimal(a), y = parseDecimal(b);
+    return Number(floorDivBig(x.n * y.n, x.d * y.d * extraDen));
+  }
+  // 業務委託費の小計：承認の関数の (total_work_min::bigint * rate) / 60 と同じ
+  function workSubtotal(totalMin, rate) {
+    return Number((BigInt(totalMin) * BigInt(rate)) / 60n);
+  }
+
   // ─── 追加明細行 ───────────────────────────────────────────
   function addInvoiceRow() {
     const inp = 'border:1px solid #cbd5e0;border-radius:4px;padding:5px 7px;font-size:0.85rem;background:#f7fafc;width:100%';
@@ -2826,9 +2853,7 @@ ${escHtml(r.memo || '')}</textarea></td>
 
   function calcExtraRow(input) {
     const tr = input.closest('tr');
-    const qty    = parseFloat(tr.querySelector('.ei-qty').value)   || 0;
-    const price  = parseFloat(tr.querySelector('.ei-price').value) || 0;
-    const amount = Math.floor(qty * price);
+    const amount = mulFloor(tr.querySelector('.ei-qty').value, tr.querySelector('.ei-price').value);
     tr.querySelector('.ei-amount').textContent = '¥' + amount.toLocaleString('ja-JP');
   }
 
@@ -2984,8 +3009,8 @@ ${escHtml(r.memo || '')}</textarea></td>
     }
     const has = id => errors.some(e => e.el.id === id);
     const rate = el('inv-rate').value.trim();
-    if (rate && !has('inv-rate') && !(Number(rate) > 0))
-      errors.push({ el: el('inv-rate'), msg: '0より大きい数値を入力してください' });
+    if (rate && !has('inv-rate') && !(Number(rate) > 0 && Number.isSafeInteger(Number(rate))))
+      errors.push({ el: el('inv-rate'), msg: '0より大きい整数を入力してください' });
     const tax = el('inv-tax').value.trim();
     if (tax && !has('inv-tax') && !(Number(tax) >= 0 && Number(tax) <= 100))
       errors.push({ el: el('inv-tax'), msg: '0〜100で入力してください' });
@@ -3041,7 +3066,7 @@ ${escHtml(r.memo || '')}</textarea></td>
 
     const totalMin = data.reduce((s, r) => s + (r.work_min || 0), 0);
     const totalHrs = totalMin / 60;
-    const subtotal = Math.floor(totalHrs * rate);
+    const subtotal = workSubtotal(totalMin, rate);
 
     // 追加明細を収集
     const extraItems = [];
@@ -3050,13 +3075,13 @@ ${escHtml(r.memo || '')}</textarea></td>
       const taxable   = tr.querySelector('.ei-tax')?.value !== 'non';
       const qty       = parseFloat(tr.querySelector('.ei-qty')?.value) || 0;
       const unitPrice = parseFloat(tr.querySelector('.ei-price')?.value) || 0;
-      const amount    = Math.floor(qty * unitPrice);
+      const amount    = mulFloor(tr.querySelector('.ei-qty')?.value, tr.querySelector('.ei-price')?.value);
       extraItems.push({ name, qty, unitPrice, amount, taxable });
     });
 
     const taxableSubtotal    = (mainTaxable ? subtotal : 0) + extraItems.filter(i =>  i.taxable).reduce((s,i) => s + i.amount, 0);
     const nonTaxableSubtotal = (!mainTaxable ? subtotal : 0) + extraItems.filter(i => !i.taxable).reduce((s,i) => s + i.amount, 0);
-    const tax   = Math.floor(taxableSubtotal * taxRate / 100);
+    const tax   = mulFloor(String(taxableSubtotal), document.getElementById('inv-tax').value, 100n);
     const total = taxableSubtotal + nonTaxableSubtotal + tax;
 
     const invNoPrefix = document.getElementById('inv-invno-prefix').textContent.trim() || invDate.replace(/-/g, '').substring(0, 6);
