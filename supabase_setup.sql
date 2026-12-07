@@ -194,6 +194,7 @@ CREATE POLICY "profiles_update" ON profiles FOR UPDATE USING (
 -- ============================================================
 -- 7. profiles テーブルに請求書設定カラムを追加
 --    ユーザーごとに発行者情報・振込先情報・時給単価を保存する
+--    ※ 請求先・消費税率・課税区分・備考・源泉徴収の列と、本人が書ける列の権限は 15. を参照
 -- ============================================================
 ALTER TABLE profiles ADD COLUMN IF NOT EXISTS inv_issuer       text;
 ALTER TABLE profiles ADD COLUMN IF NOT EXISTS inv_zip          text;
@@ -393,7 +394,7 @@ COMMIT;
 --       kintai_id_seq  : anon の全権限
 --       profiles       : anon の全権限、authenticated の TRUNCATE / REFERENCES / TRIGGER / MAINTAIN
 --     ※ authenticated の SELECT・DELETE・列ごとの INSERT / UPDATE（kintai。10. で設定）、
---       SELECT / INSERT / UPDATE / DELETE（profiles）、service_role・postgres は変えない
+--       SELECT / DELETE と列ごとの INSERT / UPDATE（profiles。15. で設定）、service_role・postgres は変えない
 --     ※ REVOKE は付いていない権限を指定してもエラーにならない
 --     ※ MAINTAIN は PostgreSQL 17 以降の権限
 -- ============================================================
@@ -1090,5 +1091,133 @@ DROP TRIGGER IF EXISTS kintai_block_closed_month ON public.kintai;
 CREATE TRIGGER kintai_block_closed_month
   BEFORE INSERT OR UPDATE OR DELETE ON public.kintai
   FOR EACH ROW EXECUTE FUNCTION public.kintai_block_closed_month();
+
+COMMIT;
+
+-- ============================================================
+-- 15. 請求書の設定（請求先・消費税率・課税区分・備考・源泉徴収）
+--     ・profiles に置く。請求先・税率・課税区分・備考は本人が書く（画面の請求書作成カード）
+--         inv_client       請求先会社名（1人1社。200 文字以内）
+--         inv_tax_rate     消費税率（0〜100 の整数。NULL は未設定で、画面は 10 を出す）
+--         inv_main_taxable 業務委託費の課税区分（true＝課税。NULL は未設定で、画面は課税を出す）
+--         inv_note         いつもの備考（1000 文字以内）
+--     ・源泉徴収の有無（inv_withholding。既定値 false＝なし）は管理者だけが書く
+--         画面のユーザー管理から public.set_invoice_withholding を呼ぶ（本体は private.invoice_set_withholding）。
+--         値が変わったときだけ、変えた日時（inv_withholding_updated_at）と管理者（_by）を入れる。履歴は持たない
+--         本人は読めるが書けない（下の列ごとの権限に入れていない）
+--     ・authenticated の profiles の INSERT・UPDATE は列ごとにする（テーブル単位では付けない）
+--         INSERT: id・name（画面の新規登録）
+--         UPDATE: name・7. の 13 列・上の 4 列
+--       → あとで profiles に列を足して本人に書かせるときは、GRANT UPDATE (列) も足すこと
+--     ・エラーの名前: invoice_admin_only（42501）・invoice_profile_not_found（P0002）・
+--       invoice_withholding_invalid（22023）
+--     既存環境への初回反映・確認・戻し方は
+--     supabase/migrations/20261207_kintai_invoice_profile.sql を参照
+-- ============================================================
+BEGIN;
+
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS inv_client                 text;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS inv_tax_rate               integer;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS inv_main_taxable           boolean;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS inv_note                   text;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS inv_withholding            boolean NOT NULL DEFAULT false;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS inv_withholding_updated_at timestamptz;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS inv_withholding_updated_by uuid;
+
+ALTER TABLE public.profiles DROP CONSTRAINT IF EXISTS profiles_inv_client_len_chk;
+ALTER TABLE public.profiles DROP CONSTRAINT IF EXISTS profiles_inv_tax_rate_chk;
+ALTER TABLE public.profiles DROP CONSTRAINT IF EXISTS profiles_inv_note_len_chk;
+ALTER TABLE public.profiles
+  ADD CONSTRAINT profiles_inv_client_len_chk CHECK (char_length(inv_client) <= 200),
+  ADD CONSTRAINT profiles_inv_tax_rate_chk   CHECK (inv_tax_rate BETWEEN 0 AND 100),
+  ADD CONSTRAINT profiles_inv_note_len_chk   CHECK (char_length(inv_note) <= 1000);
+
+COMMENT ON COLUMN public.profiles.inv_client IS
+  '請求先会社名（1人1社）。NULL は未設定';
+COMMENT ON COLUMN public.profiles.inv_tax_rate IS
+  '消費税率（%。0〜100 の整数）。NULL は未設定（画面は 10 を出す）';
+COMMENT ON COLUMN public.profiles.inv_main_taxable IS
+  '業務委託費の課税区分（true＝課税、false＝非課税）。NULL は未設定（画面は課税を出す）';
+COMMENT ON COLUMN public.profiles.inv_note IS
+  '請求書のいつもの備考。NULL は未設定';
+COMMENT ON COLUMN public.profiles.inv_withholding IS
+  '源泉徴収の有無（true＝あり）。管理者だけが set_invoice_withholding で書く。本人は読むだけ';
+COMMENT ON COLUMN public.profiles.inv_withholding_updated_at IS
+  '源泉徴収を最後に変えた日時（set_invoice_withholding が書く。値が変わったときだけ）';
+COMMENT ON COLUMN public.profiles.inv_withholding_updated_by IS
+  '源泉徴収を最後に変えた管理者（set_invoice_withholding が書く。参照なし）';
+
+-- 権限（REVOKE はテーブル単位の権限と、すでにある列ごとの権限を両方外す）
+REVOKE INSERT, UPDATE ON TABLE public.profiles FROM authenticated;
+GRANT INSERT (id, name) ON public.profiles TO authenticated;
+GRANT UPDATE (name,
+              inv_issuer, inv_zip, inv_address, inv_tel, inv_email, inv_invoice_reg, inv_rate,
+              inv_bank, inv_branch, inv_branch_no, inv_account_type, inv_account_no, inv_account_name,
+              inv_client, inv_tax_rate, inv_main_taxable, inv_note)
+  ON public.profiles TO authenticated;
+
+-- 源泉徴収を書く関数（本体。あとで別システムからも使えるよう、操作する人を引数で受け取る）
+CREATE OR REPLACE FUNCTION private.invoice_set_withholding(
+  p_user_id uuid, p_withholding boolean, p_actor uuid)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_now boolean;
+BEGIN
+  IF p_user_id IS NULL OR p_withholding IS NULL THEN
+    RAISE EXCEPTION 'ユーザーと源泉徴収の有無を指定してください（invoice_withholding_invalid）'
+      USING ERRCODE = '22023';
+  END IF;
+
+  SELECT p.inv_withholding INTO v_now
+  FROM public.profiles p
+  WHERE p.id = p_user_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'このユーザーはプロフィール（名前）が未登録のため、源泉徴収を設定できません（invoice_profile_not_found）'
+      USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_now IS DISTINCT FROM p_withholding THEN
+    UPDATE public.profiles p
+       SET inv_withholding = p_withholding,
+           inv_withholding_updated_at = now(),
+           inv_withholding_updated_by = p_actor
+     WHERE p.id = p_user_id;
+  END IF;
+
+  RETURN p_withholding;
+END;
+$$;
+
+-- 画面から呼ぶ（管理者だけ）
+CREATE OR REPLACE FUNCTION public.set_invoice_withholding(p_user_id uuid, p_withholding boolean)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'ログインしていません。再ログインしてください' USING ERRCODE = '42501';
+  END IF;
+  IF (auth.jwt() -> 'app_metadata' ->> 'role') IS DISTINCT FROM 'admin' THEN
+    RAISE EXCEPTION '管理者だけが源泉徴収を設定できます（invoice_admin_only）' USING ERRCODE = '42501';
+  END IF;
+  RETURN private.invoice_set_withholding(p_user_id, p_withholding, v_uid);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION private.invoice_set_withholding(uuid, boolean, uuid) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.set_invoice_withholding(uuid, boolean)        FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.set_invoice_withholding(uuid, boolean)     TO authenticated;
 
 COMMIT;

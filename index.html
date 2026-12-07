@@ -777,7 +777,7 @@
         </div>
         <div class="form-group">
           <label for="inv-client" class="req">請求先会社名</label>
-          <input type="text" id="inv-client" placeholder="例）株式会社〇〇" style="width:480px;max-width:100%" />
+          <input type="text" id="inv-client" maxlength="200" placeholder="例）株式会社〇〇" style="width:480px;max-width:100%" />
         </div>
       </div>
       <div class="form-group">
@@ -814,9 +814,18 @@
           </select>
         </div>
       </div>
+      <!-- 源泉徴収（管理者がユーザー管理で設定する。本人は見るだけ） -->
+      <div class="form-group full" id="inv-withholding-group">
+        <label id="inv-withholding-label">源泉徴収</label>
+        <div aria-labelledby="inv-withholding-label" style="font-size:0.9rem;color:#2d3748">
+          <span id="inv-withholding-text">なし</span>
+          <span style="font-size:0.8rem;color:#718096">（管理者が設定します。ここでは変更できません）</span>
+        </div>
+        <div id="inv-withholding-note" hidden style="font-size:0.8rem;color:#b7791f">源泉徴収の計算は、承認後の請求書（準備中）で反映します</div>
+      </div>
       <div class="form-group full">
         <label for="inv-note">備考</label>
-        <textarea id="inv-note" placeholder="例）いつもお世話になっております。来月度もよろしくお願いいたします。&#10;なお、振込手数料は貴社にてご負担いただけますと幸いです。" style="min-height:60px"></textarea>
+        <textarea id="inv-note" maxlength="1000" placeholder="例）いつもお世話になっております。来月度もよろしくお願いいたします。&#10;なお、振込手数料は貴社にてご負担いただけますと幸いです。" style="min-height:60px"></textarea>
       </div>
     </div>
 
@@ -967,6 +976,7 @@
               <th class="um-th">名前</th>
               <th class="um-th">ロール</th>
               <th class="um-th">作成日</th>
+              <th class="um-th">源泉徴収</th>
               <th class="um-th">操作</th>
             </tr>
           </thead>
@@ -1106,6 +1116,7 @@
           document.getElementById('status-dot').classList.remove('connected');
           document.getElementById('status-label').textContent = '未接続';
           records = [];
+          resetInvoiceForm();   // 前の人の請求書の欄を残さない
           return;
         }
 
@@ -1129,6 +1140,7 @@
 
   async function setupAuthenticatedUser() {
     console.log('[Auth] setupAuthenticatedUser start, role:', currentRole);
+    removeLegacyInvSettings();
 
     if (currentRole === 'admin') {
       console.log('[Auth] Admin – fetching all profiles');
@@ -1166,7 +1178,7 @@
     console.log('[Auth] Profile found:', profile.name, '– showing main screen');
     currentProfile = profile;
     applyRoleUI();
-    applyInvoiceProfileToForm(profile);
+    prepareInvoiceForm(profile);
     showScreen('main');
     loadRecords();
   }
@@ -2858,7 +2870,10 @@ ${escHtml(r.memo || '')}</textarea></td>
   }
 
   // ─── 請求書作成 ───────────────────────────────────────────
-  // ユーザー固有（Supabaseに保存）: 発行者情報・振込先・時給単価
+  // ユーザー固有（profiles に保存。supabase_setup.sql 7.・15.）:
+  //   発行者情報・振込先・時給単価・請求先・消費税率・業務委託費の課税区分・備考
+  //   源泉徴収（inv_withholding）は管理者だけが書く列なので、ここには入れない
+  //   （入れると本人の保存全体が権限エラーになる。表示は renderInvWithholding）
   const INV_PROFILE_MAP = {
     issuer:      'inv-issuer',
     zip:         'inv-zip',
@@ -2872,16 +2887,20 @@ ${escHtml(r.memo || '')}</textarea></td>
     branchNo:    'inv-branch-no',
     accountType: 'inv-account-type',
     accountNo:   'inv-account-no',
-    accountName: 'inv-account-name'
-  };
-
-  // 請求書ごと（localStorageに保存）: 請求先・税率・請求書番号など
-  const INV_LOCAL_MAP = {
-    invNoSeq:    'inv-invno-seq',
+    accountName: 'inv-account-name',
     client:      'inv-client',
     taxRate:     'inv-tax',
-    mainTaxable: 'inv-main-taxable'
+    mainTaxable: 'inv-main-taxable',
+    note:        'inv-note'
   };
+
+  // 請求書ごと（localStorage。キーはユーザーごとの invoice_settings_local:{ユーザーID}）:
+  //   請求書番号の連番（と支払期限 dueDate）
+  const INV_LOCAL_MAP = {
+    invNoSeq:    'inv-invno-seq'
+  };
+  // 2026-12 より前のキー（ユーザーで分かれていなかった）。値は移さず、ログインしたあとに消す
+  const INV_LOCAL_LEGACY_KEY = 'invoice_settings_local';
 
   // Supabase カラム名との対応（スネークケース）
   const PROFILE_COL = {
@@ -2897,17 +2916,54 @@ ${escHtml(r.memo || '')}</textarea></td>
     branchNo:    'inv_branch_no',
     accountType: 'inv_account_type',
     accountNo:   'inv_account_no',
-    accountName: 'inv_account_name'
+    accountName: 'inv_account_name',
+    client:      'inv_client',
+    taxRate:     'inv_tax_rate',
+    mainTaxable: 'inv_main_taxable',
+    note:        'inv_note'
   };
 
-  // プロフィールデータから請求書フォームに値を反映
+  // 欄の値 ⇔ DB の値の変換。ここにない欄は「前後の空白を除き、空なら NULL」で送り、DB の値をそのまま欄に入れる
+  //   toDb が undefined を返した欄は送らない（DB の型・CHECK に合わず、送ると保存全体が失敗するため）。
+  //   そのときは label をトーストに出す
+  const INV_FIELD_CONV = {
+    rate: {
+      label: '時給単価（0より大きい整数）',
+      toDb: v => { v = v.trim(); if (!v) return null; const n = Number(v); return Number.isSafeInteger(n) && n > 0 ? n : undefined; },
+    },
+    taxRate: {
+      label: '消費税率（0〜100の整数）',
+      toDb: v => { v = v.trim(); if (!v) return null; const n = Number(v); return Number.isInteger(n) && n >= 0 && n <= 100 ? n : undefined; },
+    },
+    mainTaxable: {
+      toDb:    v => v !== 'non',                          // true＝課税
+      toField: val => val === false ? 'non' : 'taxable',
+    },
+    client: {
+      label: '請求先会社名（200文字まで）',
+      toDb: v => { v = v.trim(); return !v ? null : v.length <= 200 ? v : undefined; },
+    },
+    note: {
+      label: '備考（1000文字まで）',
+      toDb: v => { v = v.trim(); return !v ? null : v.length <= 1000 ? v : undefined; },
+    },
+  };
+
+  // プロフィールデータから請求書フォームに値を反映（DB が NULL の欄は今の値のまま）
   function applyInvoiceProfileToForm(profile) {
     for (const [key, elId] of Object.entries(INV_PROFILE_MAP)) {
-      const col = PROFILE_COL[key];
-      const val = profile?.[col];
-      const el  = document.getElementById(elId);
-      if (el && val != null) el.value = val;
+      const val  = profile?.[PROFILE_COL[key]];
+      const el   = document.getElementById(elId);
+      const conv = INV_FIELD_CONV[key];
+      if (el && val != null) el.value = conv?.toField ? conv.toField(val) : val;
     }
+    renderInvWithholding(profile?.inv_withholding === true);
+  }
+
+  // 源泉徴収の表示（本人は変えられない。管理者がユーザー管理で設定する）
+  function renderInvWithholding(on) {
+    document.getElementById('inv-withholding-text').textContent = on ? 'あり' : 'なし';
+    document.getElementById('inv-withholding-note').hidden = !on;
   }
 
   // フォームの値を Supabase の profiles テーブルに保存（デバウンス付き）
@@ -2920,22 +2976,59 @@ ${escHtml(r.memo || '')}</textarea></td>
   async function saveInvProfileToSupabase() {
     if (!sb || !currentUser || currentRole === 'admin') return;
     const updates = {};
+    const skipped = [];
     for (const [key, elId] of Object.entries(INV_PROFILE_MAP)) {
       const el = document.getElementById(elId);
-      if (el) updates[PROFILE_COL[key]] = el.value.trim() || null;
+      if (!el) continue;
+      const conv = INV_FIELD_CONV[key];
+      const val  = conv ? conv.toDb(el.value) : (el.value.trim() || null);
+      if (val === undefined) { skipped.push(conv.label); continue; }
+      updates[PROFILE_COL[key]] = val;
     }
     const { error } = await sb.from('profiles').update(updates).eq('id', currentUser.id);
-    if (error) console.error('[InvSettings] save error:', error.message);
+    if (error) {
+      console.error('[InvSettings] save error:', error.message);
+      showToast('請求書の設定を保存できませんでした: ' + error.message, true, 6000);
+      return;
+    }
+    if (skipped.length) {
+      showToast(`次の欄は入力が正しくないため保存していません: ${skipped.join('、')}。ほかの欄は保存しました`, true, 6000);
+    }
+  }
+
+  // 連番・支払期限の localStorage のキー（ユーザーごと）
+  function invLocalKey() {
+    return currentUser ? `${INV_LOCAL_LEGACY_KEY}:${currentUser.id}` : null;
   }
 
   function saveLocalInvSettings() {
+    const k = invLocalKey();
+    if (!k || currentRole === 'admin') return;
     const s = {};
     for (const [key, id] of Object.entries(INV_LOCAL_MAP)) {
       const el = document.getElementById(id);
       if (el) s[key] = el.value;
     }
     s.dueDate = document.getElementById('inv-due-date').value;
-    localStorage.setItem('invoice_settings_local', JSON.stringify(s));
+    try { localStorage.setItem(k, JSON.stringify(s)); } catch (e) { console.warn('[InvSettings] local save failed:', e); }
+  }
+
+  // ログインした本人の連番・支払期限を localStorage から戻す（なければ初期値のまま）
+  function loadLocalInvSettings() {
+    const k = invLocalKey();
+    let local = {};
+    if (k) {
+      try { local = JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch (_) { local = {}; }
+    }
+    for (const [key, id] of Object.entries(INV_LOCAL_MAP)) {
+      if (local[key] != null) { const el = document.getElementById(id); if (el) el.value = local[key]; }
+    }
+    if (local.dueDate) document.getElementById('inv-due-date').value = local.dueDate;
+  }
+
+  // 前のキー（ユーザーで分かれていない）を消す。値は DB に移さない
+  function removeLegacyInvSettings() {
+    try { localStorage.removeItem(INV_LOCAL_LEGACY_KEY); } catch (_) {}
   }
 
   function updateInvNoPrefix() {
@@ -2944,37 +3037,66 @@ ${escHtml(r.memo || '')}</textarea></td>
     document.getElementById('inv-invno-prefix').textContent = prefix;
   }
 
-  (function initInvoiceForm() {
-    // 請求日は今日、期間は前月1日〜前月末日で初期化
-    const now      = new Date();
-    const firstDay = new Date(now.getFullYear(), now.getMonth() - 1, 1).toLocaleDateString('sv');
-    const lastDay  = new Date(now.getFullYear(), now.getMonth(), 0).toLocaleDateString('sv');
-    const dueDay   = new Date(now.getFullYear(), now.getMonth() + 2, 0).toLocaleDateString('sv');
+  // 請求日は今日、期間は前月1日〜前月末日、支払期限は翌々月末にする
+  function setInvoiceDateDefaults() {
+    const now = new Date();
     document.getElementById('inv-date').value     = now.toLocaleDateString('sv');
-    document.getElementById('inv-from').value     = firstDay;
-    document.getElementById('inv-to').value       = lastDay;
-
-    // localStorageから請求書ごとの設定を復元
-    const local = JSON.parse(localStorage.getItem('invoice_settings_local') || '{}');
-    for (const [key, id] of Object.entries(INV_LOCAL_MAP)) {
-      if (local[key] != null) { const el = document.getElementById(id); if (el) el.value = local[key]; }
-    }
-    document.getElementById('inv-due-date').value = local.dueDate || dueDay;
-
+    document.getElementById('inv-from').value     = new Date(now.getFullYear(), now.getMonth() - 1, 1).toLocaleDateString('sv');
+    document.getElementById('inv-to').value       = new Date(now.getFullYear(), now.getMonth(), 0).toLocaleDateString('sv');
+    document.getElementById('inv-due-date').value = new Date(now.getFullYear(), now.getMonth() + 2, 0).toLocaleDateString('sv');
     updateInvNoPrefix();
+  }
+
+  let invFormUserId = null;   // 請求書の欄に値を入れた人（別の人に替わったら、欄を初期値に戻してから入れる）
+
+  // 請求書の欄をすべて初期値に戻す（ログアウト・別の人のログインのとき。前の人の値を残さない）
+  function resetInvoiceForm() {
+    clearTimeout(invSaveTimer);   // 前の人の保存の予約を取り消す
+    invSaveTimer = null;
+    for (const id of [...Object.values(INV_PROFILE_MAP), ...Object.values(INV_LOCAL_MAP)]) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      if (el.tagName === 'SELECT') {
+        const def = [...el.options].findIndex(o => o.defaultSelected);
+        el.selectedIndex = def >= 0 ? def : 0;
+      } else {
+        el.value = el.defaultValue;   // HTML に書いた値（税率は 10、ほかは空）
+      }
+    }
+    setInvoiceDateDefaults();
+    document.getElementById('inv-extra-rows').innerHTML = '';
+    clearFieldErrors(document.getElementById('section-invoice'));
+    renderInvWithholding(false);
+    invFormUserId = null;
+  }
+
+  // ログインした本人の請求書の欄を用意する（setupAuthenticatedUser・saveProfile から呼ぶ）
+  //   同じ人で呼ばれ直したとき（ログインの更新など）は、入力中の期間・追加明細を消さないよう DB の値だけ入れ直す
+  function prepareInvoiceForm(profile) {
+    if (invFormUserId !== (currentUser?.id ?? null)) {
+      resetInvoiceForm();
+      loadLocalInvSettings();
+      invFormUserId = currentUser?.id ?? null;
+    }
+    applyInvoiceProfileToForm(profile);
+  }
+
+  (function initInvoiceForm() {
+    // ログイン前なので日付の初期値だけ入れる（連番・支払期限・DB の値は、ログイン後に prepareInvoiceForm で入れる）
+    setInvoiceDateDefaults();
     document.getElementById('inv-from').addEventListener('change', updateInvNoPrefix);
 
     // 請求日を変更したら期間を前月1日〜前月末日に自動設定
     document.getElementById('inv-date').addEventListener('change', applyInvPeriodFromDate);
 
-    // 請求書ごとの設定はlocalStorageへ自動保存
+    // 請求書ごとの設定（連番・支払期限）は localStorage へ自動保存
     for (const id of Object.values(INV_LOCAL_MAP)) {
       const el = document.getElementById(id);
       if (el) el.addEventListener('change', saveLocalInvSettings);
     }
     document.getElementById('inv-due-date').addEventListener('change', saveLocalInvSettings);
 
-    // ユーザー固有設定はSupabaseへ自動保存（デバウンス）
+    // ユーザー固有設定は DB へ自動保存（デバウンス）
     for (const id of Object.values(INV_PROFILE_MAP)) {
       const el = document.getElementById(id);
       if (el) el.addEventListener('change', scheduleInvProfileSave);
@@ -3012,8 +3134,8 @@ ${escHtml(r.memo || '')}</textarea></td>
     if (rate && !has('inv-rate') && !(Number(rate) > 0 && Number.isSafeInteger(Number(rate))))
       errors.push({ el: el('inv-rate'), msg: '0より大きい整数を入力してください' });
     const tax = el('inv-tax').value.trim();
-    if (tax && !has('inv-tax') && !(Number(tax) >= 0 && Number(tax) <= 100))
-      errors.push({ el: el('inv-tax'), msg: '0〜100で入力してください' });
+    if (tax && !has('inv-tax') && !(Number.isInteger(Number(tax)) && Number(tax) >= 0 && Number(tax) <= 100))
+      errors.push({ el: el('inv-tax'), msg: '0〜100の整数で入力してください' });
     const from = el('inv-from').value, to = el('inv-to').value;
     if (from && to && from > to)
       errors.push({ el: el('inv-to'), msg: '終了日は開始日以降にしてください' });
@@ -3034,7 +3156,8 @@ ${escHtml(r.memo || '')}</textarea></td>
     const from       = document.getElementById('inv-from').value;
     const to         = document.getElementById('inv-to').value;
     const rate          = parseFloat(document.getElementById('inv-rate').value) || 0;
-    const taxRate       = parseFloat(document.getElementById('inv-tax').value) ?? 10;
+    // 税率は必須（INV_REQUIRED）。空なら下の validateInvoiceInputs で止まり、10 では作らない
+    const taxRate       = Number(document.getElementById('inv-tax').value);
     const mainTaxable   = document.getElementById('inv-main-taxable').value === 'taxable';
     const zip        = g('inv-zip');
     const address    = g('inv-address');
@@ -3365,6 +3488,7 @@ function dlPDF() {
     }
     currentUser = null; currentRole = 'user'; currentProfile = null; allProfiles = {};
     records = [];
+    resetInvoiceForm();   // 前の人の請求書の欄を残さない
     document.getElementById('header-user').style.display = 'none';
     document.getElementById('status-dot').classList.remove('connected');
     document.getElementById('status-label').textContent = '未接続';
@@ -3389,8 +3513,9 @@ function dlPDF() {
     btn.disabled = false; btn.textContent = '登録して始める';
 
     if (error) { errEl.textContent = '登録に失敗しました: ' + error.message; return; }
-    currentProfile = { id: currentUser.id, name };
+    currentProfile = { id: currentUser.id, name, inv_withholding: false };
     applyRoleUI();
+    if (currentRole !== 'admin') prepareInvoiceForm(currentProfile);
     showScreen('main');
     loadRecords();
   }
@@ -3440,6 +3565,34 @@ function dlPDF() {
     document.getElementById('user-mgmt-modal').style.display = 'none';
   }
 
+  // 源泉徴収: list_users_for_admin は返さないので、profiles（RLS で管理者は全員の行を読める）から別に読む。
+  //   変えるのは rpc set_invoice_withholding（管理者だけ。supabase_setup.sql 15.）
+  const INVOICE_MESSAGES = {
+    invoice_admin_only:          '管理者だけが源泉徴収を設定できます',
+    invoice_profile_not_found:   'このユーザーはプロフィール（名前）が未登録のため、源泉徴収を設定できません',
+    invoice_withholding_invalid: '源泉徴収の値が正しくありません',
+  };
+  function invoiceErrorText(error) {
+    const msg = error?.message || '';
+    const name = Object.keys(INVOICE_MESSAGES).find(k => msg.includes(k));
+    return name ? INVOICE_MESSAGES[name] : msg;
+  }
+
+  let umUsers = new Map();   // ユーザー管理の一覧の人（id → { email, name }）。確認ダイアログの名前に使う
+
+  // id → 源泉徴収（true/false）。profiles の行がない人は入らない。読めなかったら null
+  async function fetchWithholdingMap() {
+    try {
+      const { data, error } = await sb.from('profiles').select('id, inv_withholding');
+      if (error) throw error;
+      return new Map((data || []).map(p => [p.id, p.inv_withholding === true]));
+    } catch (e) {
+      console.error('[UserMgmt] withholding load error:', e);
+      showToast('源泉徴収の設定を読み込めませんでした: ' + (e.message || e), true, 6000);
+      return null;
+    }
+  }
+
   async function loadUsers() {
     const tbody = document.getElementById('user-table-body');
     if (!tbody) return;
@@ -3447,7 +3600,8 @@ function dlPDF() {
     try {
       const { data, error } = await sb.rpc('list_users_for_admin');
       if (error) throw error;
-      renderUserTable(data || []);
+      const withholding = await fetchWithholdingMap();
+      renderUserTable(data || [], withholding);
     } catch (e) {
       console.error('[UserMgmt] loadUsers error:', e);
       tbody.innerHTML = `<tr><td colspan="6" class="um-td" style="text-align:center;color:#c53030;line-height:1.8">
@@ -3457,8 +3611,48 @@ function dlPDF() {
     }
   }
 
-  function renderUserTable(users) {
+  // 源泉徴収の欄：個人ユーザーで profiles の行がある人だけ選べる。管理者・名前が未設定の人・読めなかったときは「—」
+  function withholdingCell(u, withholding) {
+    if (u.role === 'admin' || !withholding || !withholding.has(u.id)) {
+      const title = u.role === 'admin' ? '管理者は対象外です'
+                  : !withholding ? '読み込めませんでした' : 'プロフィール（名前）が未登録です';
+      return `<span style="color:#a0aec0" title="${title}">—</span>`;
+    }
+    const on = withholding.get(u.id);
+    return `<select class="um-withholding" aria-label="源泉徴収" onchange="changeWithholding(this, '${u.id}')"
+              style="padding:4px 8px;border:1px solid #cbd5e0;border-radius:6px;font-size:0.82rem;background:#f7fafc">
+              <option value="false"${on ? '' : ' selected'}>なし</option>
+              <option value="true"${on ? ' selected' : ''}>あり</option>
+            </select>`;
+  }
+
+  // 源泉徴収を変えた：確認してからすぐ保存。やめた・失敗したら元に戻す
+  async function changeWithholding(sel, userId) {
+    const next  = sel.value === 'true';
+    const prev  = !next;
+    const u     = umUsers.get(userId);
+    const label = u?.name || u?.email || 'このユーザー';
+    if (!confirm(`${label} さんの源泉徴収を「${next ? 'あり' : 'なし'}」にしますか？`)) {
+      sel.value = String(prev);
+      return;
+    }
+    sel.disabled = true;
+    try {
+      const { error } = await sb.rpc('set_invoice_withholding', { p_user_id: userId, p_withholding: next });
+      if (error) throw error;
+      showToast(`${label} さんの源泉徴収を「${next ? 'あり' : 'なし'}」にしました`);
+    } catch (e) {
+      console.error('[UserMgmt] set withholding error:', e);
+      sel.value = String(prev);
+      showToast('源泉徴収を保存できませんでした: ' + invoiceErrorText(e), true, 6000);
+    } finally {
+      sel.disabled = false;
+    }
+  }
+
+  function renderUserTable(users, withholding = null) {
     const tbody = document.getElementById('user-table-body');
+    umUsers = new Map(users.map(u => [u.id, { email: u.email, name: u.name }]));
     if (!users.length) {
       tbody.innerHTML = '<tr><td colspan="6" class="um-td" style="text-align:center;color:#a0aec0">ユーザーが見つかりません</td></tr>';
       return;
@@ -3475,6 +3669,7 @@ function dlPDF() {
         <td class="um-td">${escHtml(u.name || '（未設定）')}</td>
         <td class="um-td">${roleBadge}</td>
         <td class="um-td" style="color:#718096;font-size:0.82rem">${created}</td>
+        <td class="um-td">${withholdingCell(u, withholding)}</td>
         <td class="um-td" style="white-space:nowrap">
           <button class="btn-save-row" onclick="resetUserPassword('${escHtml(u.email)}')">リセット送信</button>
           ${isSelf ? '' : `<button class="btn-delete" style="margin-left:4px" onclick="deleteUser('${u.id}','${escHtml(u.email)}')">削除</button>`}
