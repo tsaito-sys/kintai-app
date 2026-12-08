@@ -224,6 +224,11 @@
     .field-error-msg { color: #c53030; font-size: 0.72rem; line-height: 1.3; margin-top: 3px; white-space: normal; }
     .inv-tax-row > .field-error-msg { flex-basis: 100%; margin-top: -8px; }
 
+    /* ─── 請求書の追加明細 ─── */
+    /* 「税抜（源泉の計算用）」の列は、源泉徴収ありの人だけに出す（renderInvWithholding が show-wh を付ける） */
+    #inv-items-table:not(.show-wh) .inv-wh-col { display: none; }
+    .inv-items-msg { font-size: 0.8rem; margin-top: 6px; }
+
     /* ─── Summary ─── */
     .summary-grid {
       display: flex;
@@ -894,17 +899,21 @@
       </div>
     </details>
 
-    <!-- 追加明細 -->
+    <!-- 追加明細（月ごとに DB に保存。月は期間（開始）の月。supabase_setup.sql 16.） -->
     <div style="margin-top:16px;border-top:1px solid #e2e8f0;padding-top:14px">
-      <label style="font-size:0.8rem;font-weight:600;color:#4a5568">追加明細（稼働時間行の下に追加されます）</label>
+      <label style="font-size:0.8rem;font-weight:600;color:#4a5568">追加明細<span id="inv-items-month"></span>（稼働時間行の下に追加されます）</label>
+      <div id="inv-items-closed" class="inv-items-msg" hidden style="color:#b7791f">この月は提出済または承認済のため、追加明細を変更できません。直す場合は管理者に差し戻しを依頼してください</div>
+      <div id="inv-items-status" class="inv-items-msg" hidden style="color:#c53030"></div>
       <div class="table-wrap" style="margin-top:8px">
-        <table style="width:100%;border-collapse:collapse;font-size:0.82rem">
+        <table id="inv-items-table" style="width:100%;border-collapse:collapse;font-size:0.82rem">
           <thead>
             <tr style="background:#f7fafc">
+              <th style="padding:6px 8px;width:90px;border:1px solid #e2e8f0;font-weight:600;color:#4a5568">種類</th>
               <th style="padding:6px 8px;text-align:left;border:1px solid #e2e8f0;font-weight:600;color:#4a5568">品番・品名</th>
               <th style="padding:6px 8px;text-align:right;width:70px;border:1px solid #e2e8f0;font-weight:600;color:#4a5568">数量</th>
               <th style="padding:6px 8px;text-align:right;width:100px;border:1px solid #e2e8f0;font-weight:600;color:#4a5568">単価（円）</th>
               <th style="padding:6px 8px;text-align:right;width:100px;border:1px solid #e2e8f0;font-weight:600;color:#4a5568">金額</th>
+              <th class="inv-wh-col" style="padding:6px 8px;text-align:right;width:110px;border:1px solid #e2e8f0;font-weight:600;color:#4a5568">税抜（源泉の計算用）</th>
               <th style="padding:6px 8px;width:80px;border:1px solid #e2e8f0;font-weight:600;color:#4a5568">課税区分</th>
               <th style="padding:6px 8px;width:28px;border:1px solid #e2e8f0"></th>
             </tr>
@@ -912,7 +921,12 @@
           <tbody id="inv-extra-rows"></tbody>
         </table>
       </div>
-      <button type="button" class="btn btn-secondary" style="margin-top:8px;font-size:0.82rem;padding:6px 14px" onclick="addInvoiceRow()">＋ 行を追加</button>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px">
+        <button type="button" id="inv-items-add" class="btn btn-secondary" style="font-size:0.82rem;padding:6px 14px" onclick="addInvoiceRow()">＋ 行を追加</button>
+        <button type="button" id="inv-items-save" class="btn btn-secondary" style="font-size:0.82rem;padding:6px 14px" onclick="saveInvoiceItems()">追加明細を保存</button>
+        <span id="inv-items-dirty" hidden style="font-size:0.8rem;color:#b7791f">保存していない変更があります</span>
+      </div>
+      <div id="inv-items-span-note" class="inv-items-msg" hidden style="color:#b7791f"></div>
     </div>
 
     <div class="btn-row">
@@ -1459,7 +1473,7 @@
   // 月の締め（supabase_setup.sql 14.）のエラーの案内文。
   // DB のメッセージの括弧内の名前で見分ける（コードは 55000・22023・42501 が混ざるので名前だけで見る）
   const CLOSING_MESSAGES = {
-    kintai_month_closed:           'この月は締め（提出済・承認済）のため、追加・編集・削除できません。直す場合は管理者に差し戻しを依頼してください',
+    kintai_month_closed:           'この月は提出済または承認済のため、追加・編集・削除できません。直す場合は管理者に差し戻しを依頼してください',
     kintai_closing_month_invalid:  'この月は締めの対象ではありません（2026年11月分から）',
     kintai_closing_too_early:      'この月はまだ締められません。翌月1日から締められます',
     kintai_closing_already:        'この月はすでに提出済または承認済です',
@@ -1618,7 +1632,7 @@
       tbody.innerHTML = data.map(r => {
         const locked = isClosedDate(r.date);
         const dis = locked ? ' disabled' : '';
-        const lockTitle = locked ? ' title="締めた月のため変更できません"' : '';
+        const lockTitle = locked ? ' title="提出済または承認済のため変更できません"' : '';
         return `
         <tr data-id="${r.id}"${locked ? ' data-locked="1"' : ''}>
           <td><input type="date" class="r-date" value="${r.date}" style="${inp};width:150px"${dis}></td>
@@ -1633,7 +1647,7 @@ ${escHtml(r.memo || '')}</textarea></td>
             <button class="btn-delete" onclick="deleteRecord('${r.id}')"${dis}${lockTitle}>削除</button>
             <div class="slack-row"><button class="btn-slack-row" onclick="reportToSlack('${r.id}', this)">Slackに報告</button></div>
             <div class="slack-mark">${slackMarkText(r)}</div>
-            ${locked ? '<div class="closed-note">締めた月のため変更できません</div>' : ''}
+            ${locked ? '<div class="closed-note">提出済または承認済のため変更できません</div>' : ''}
           </td>
         </tr>`;
       }).join('');
@@ -1839,7 +1853,12 @@ ${escHtml(r.memo || '')}</textarea></td>
       showToast(`保存していない変更がある行が${unsaved}行あります。保存するか元に戻してから締めてください`, true, 6000);
       return;
     }
-    if (!confirm(`${y}年${m}月分を提出します。\n提出後は、この月の勤怠を追加・編集・削除できません。自分では取り消せません（直す場合は管理者に差し戻しを依頼してください）。\nよろしいですか？`)) return;
+    // 追加明細も提出すると直せなくなるので、その月の保存していない変更があれば止める
+    if (invItemsDirty() && invItemsMonth === `${ymKey(y, m)}-01`) {
+      showToast(`${y}年${m}月分の追加明細に保存していない変更があります。保存してから締めてください`, true, 6000);
+      return;
+    }
+    if (!confirm(`${y}年${m}月分を提出します。\n提出後は、この月の勤怠を追加・編集・削除できません。追加明細は提出すると変更できません。自分では取り消せません（直す場合は管理者に差し戻しを依頼してください）。\nよろしいですか？`)) return;
     // 提出が成功したら、続けて Slack に通知する（トーストは通知の結果の 1 つだけ出す）
     await runClosingRpc('submit_kintai_closing', { p_month: `${ymKey(y, m)}-01` }, `${y}年${m}月分を提出しました`,
                         () => sendClosingNotify(y, m, { afterSubmit: true }));
@@ -2046,6 +2065,7 @@ ${escHtml(r.memo || '')}</textarea></td>
     } finally {
       closingBusy = false;
       loadRecords();
+      refreshInvItemsClosed();   // 追加明細の欄も、締めの状態に合わせる
     }
   }
 
@@ -2839,23 +2859,61 @@ ${escHtml(r.memo || '')}</textarea></td>
   }
 
   // ─── 追加明細行 ───────────────────────────────────────────
-  function addInvoiceRow() {
+  // 種類：交通費（transport。非課税・税込の実費・0 以上で固定）／その他（other。マイナスの単価も可）
+  // 数量・単価は step="any"（矢印・ホイールで整数に丸めない）。単価は min を付けない（その他のマイナスのため）
+  // item: DB から読んだ行 { kind, name, qty, unit_price, taxable }（省略すると空の「その他」の行）
+  function addInvoiceRow(item) {
     const inp = 'border:1px solid #cbd5e0;border-radius:4px;padding:5px 7px;font-size:0.85rem;background:#f7fafc;width:100%';
+    const td  = 'padding:4px 6px;border:1px solid #e2e8f0';
     const tbody = document.getElementById('inv-extra-rows');
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td style="padding:4px 6px;border:1px solid #e2e8f0"><input type="text" class="ei-name" style="${inp}" placeholder="品番・品名"></td>
-      <td style="padding:4px 6px;border:1px solid #e2e8f0"><input type="number" class="ei-qty" style="${inp};text-align:right" placeholder="1" min="0" oninput="calcExtraRow(this)"></td>
-      <td style="padding:4px 6px;border:1px solid #e2e8f0"><input type="number" class="ei-price" style="${inp};text-align:right" placeholder="0" min="0" oninput="calcExtraRow(this)"></td>
-      <td style="padding:4px 6px;border:1px solid #e2e8f0;text-align:right;white-space:nowrap" class="ei-amount">¥0</td>
-      <td style="padding:4px 6px;border:1px solid #e2e8f0">
+      <td style="${td}">
+        <select class="ei-kind" style="${inp}" onchange="updateExtraRowKind(this)"><option value="other">その他</option><option value="transport">交通費</option></select>
+      </td>
+      <td style="${td}"><input type="text" class="ei-name" style="${inp}" maxlength="200" placeholder="品番・品名" oninput="updateInvItemsDirty()"></td>
+      <td style="${td}"><input type="number" class="ei-qty" style="${inp};text-align:right" placeholder="1" min="0" step="any" oninput="calcExtraRow(this)"></td>
+      <td style="${td}"><input type="number" class="ei-price" style="${inp};text-align:right" placeholder="0" step="any" oninput="calcExtraRow(this)"></td>
+      <td style="${td};text-align:right;white-space:nowrap" class="ei-amount">¥0</td>
+      <td style="${td};text-align:right;white-space:nowrap" class="ei-net inv-wh-col">—</td>
+      <td style="${td}">
         <select class="ei-tax" style="${inp}" onchange="updateExtraRowTaxType(this)"><option value="taxable">課税</option><option value="non">非課税</option></select>
       </td>
-      <td style="padding:4px 6px;border:1px solid #e2e8f0;text-align:center">
-        <button type="button" onclick="this.closest('tr').remove()" style="background:none;border:none;color:#c53030;cursor:pointer;font-size:1.1rem;line-height:1">×</button>
+      <td style="${td};text-align:center">
+        <button type="button" class="ei-del" onclick="removeInvoiceRow(this)" style="background:none;border:none;color:#c53030;cursor:pointer;font-size:1.1rem;line-height:1">×</button>
       </td>
     `;
+    if (item) {
+      tr.querySelector('.ei-kind').value  = item.kind === 'transport' ? 'transport' : 'other';
+      tr.querySelector('.ei-name').value  = item.name ?? '';
+      tr.querySelector('.ei-qty').value   = item.qty ?? '';
+      tr.querySelector('.ei-price').value = item.unit_price ?? '';
+      tr.querySelector('.ei-tax').value   = item.taxable === false ? 'non' : 'taxable';
+    }
     tbody.appendChild(tr);
+    applyExtraRowKind(tr);
+    calcExtraRow(tr.querySelector('.ei-price'));
+    if (invItemsClosed) setInvItemsRowDisabled(tr, true);
+  }
+
+  function removeInvoiceRow(btn) {
+    btn.closest('tr').remove();
+    updateInvItemsDirty();
+  }
+
+  // 交通費は課税区分を「非課税」に固定する（変えられない）
+  function applyExtraRowKind(tr) {
+    const transport = tr.querySelector('.ei-kind').value === 'transport';
+    const tax = tr.querySelector('.ei-tax');
+    if (transport) tax.value = 'non';
+    tax.dataset.fixed = transport ? '1' : '';
+    tax.disabled = transport || invItemsClosed;
+  }
+
+  function updateExtraRowKind(select) {
+    const tr = select.closest('tr');
+    applyExtraRowKind(tr);
+    calcExtraRow(tr.querySelector('.ei-price'));
   }
 
   function updateExtraRowTaxType(select) {
@@ -2863,10 +2921,303 @@ ${escHtml(r.memo || '')}</textarea></td>
     calcExtraRow(tr.querySelector('.ei-price'));
   }
 
+  // 消費税率の欄の値（0〜100 の整数のときだけ数。それ以外は null）
+  function invTaxRateOrNull() {
+    const v = document.getElementById('inv-tax').value.trim();
+    const n = Number(v);
+    return v !== '' && Number.isInteger(n) && n >= 0 && n <= 100 ? n : null;
+  }
+
+  // 交通費（税込の実費）の税抜：floor( floor(数量 × 単価) × 100 ÷ (100 ＋ 税率) )
+  //   単価を先に税抜にしてから数量を掛ける形にはしない（金額の欄と同じ floor(数量 × 単価) から出す）
+  function transportNetAmount(amount, taxRate) {
+    return Number(floorDivBig(BigInt(amount) * 100n, BigInt(100 + taxRate)));
+  }
+
   function calcExtraRow(input) {
     const tr = input.closest('tr');
     const amount = mulFloor(tr.querySelector('.ei-qty').value, tr.querySelector('.ei-price').value);
     tr.querySelector('.ei-amount').textContent = '¥' + amount.toLocaleString('ja-JP');
+    // 税抜（源泉の計算用）は交通費の行だけ。表示だけで、請求書の計算には使わない（源泉徴収の計算は承認後の請求書で入れる）
+    const taxRate = invTaxRateOrNull();
+    tr.querySelector('.ei-net').textContent =
+      tr.querySelector('.ei-kind').value === 'transport' && taxRate !== null
+        ? '¥' + transportNetAmount(amount, taxRate).toLocaleString('ja-JP')
+        : '—';
+    updateInvItemsDirty();
+  }
+
+  function recalcAllExtraRows() {
+    document.querySelectorAll('#inv-extra-rows tr').forEach(tr => calcExtraRow(tr.querySelector('.ei-price')));
+  }
+
+  // ─── 追加明細の読み書き（DB: kintai_invoice_item・rpc save_kintai_invoice_items。supabase_setup.sql 16.） ──
+  // 明細の月は「期間（開始）の月」。期間（開始）の月を変えたら、その月の明細を読み直す。
+  // 締めた月（提出済・承認済）は、表を読むだけにする（変更は DB のトリガーが止める）
+  const INV_ITEMS_MAX = 50;
+  const INVOICE_ITEM_MESSAGES = {
+    invoice_item_month_closed:  'この月は提出済または承認済のため、追加明細を変更できません。直す場合は管理者に差し戻しを依頼してください',
+    invoice_item_too_many:      `追加明細は1か月${INV_ITEMS_MAX}行までです`,
+    invoice_item_month_invalid: '追加明細の月が正しくありません。期間（開始）を確かめてください',
+    invoice_item_invalid:       '追加明細の形式が正しくありません。画面を読み直してください',
+  };
+  function invoiceItemErrorText(error) {
+    const msg = error?.message || '';
+    const name = Object.keys(INVOICE_ITEM_MESSAGES).find(k => msg.includes(k));
+    if (name) return INVOICE_ITEM_MESSAGES[name];
+    if (error?.code === '23514') return '追加明細に範囲外の値があります（数量・単価・品名を確かめてください）';
+    return '追加明細を保存できませんでした: ' + msg;
+  }
+
+  let invItemsMonth   = null;    // 表に出している明細の月（'YYYY-MM-01'）。期間（開始）が空なら null
+  let invItemsLoaded  = false;   // その月の明細を読めた（読めていなければ保存・請求書の作成をしない）
+  let invItemsClosed  = false;   // その月が締め（提出済・承認済）
+  let invItemsSaved   = '[]';    // 最後に読んだ・保存した表の中身（変更があるかを比べる）
+  let invItemsLoadSeq = 0;       // 読み込みの番号（古い読み込みの結果を捨てる）
+  let invItemsBusy    = false;   // 保存中
+  let invPeriodPrev   = { from: '', to: '' };   // 月の切り替えを取りやめたときに戻す期間
+
+  const invItemsMonthOf = from => /^\d{4}-\d{2}-\d{2}$/.test(from || '') ? from.slice(0, 7) + '-01' : null;
+  const invMonthLabel   = month => `${Number(month.slice(0, 4))}年${Number(month.slice(5, 7))}月分`;
+
+  // 表の中身（比べる用）。品名・数量・単価がどれも空の行は数えない（保存しない・請求書に載せない）
+  function invItemsSnapshot() {
+    const rows = [];
+    document.querySelectorAll('#inv-extra-rows tr').forEach(tr => {
+      const v = c => tr.querySelector(c).value;
+      if (!v('.ei-name').trim() && !v('.ei-qty').trim() && !v('.ei-price').trim()) return;
+      rows.push([v('.ei-kind'), v('.ei-name').trim(), v('.ei-qty').trim(), v('.ei-price').trim(), v('.ei-tax')]);
+    });
+    return JSON.stringify(rows);
+  }
+  function invItemsDirty() {
+    return invItemsLoaded && !invItemsClosed && invItemsSnapshot() !== invItemsSaved;
+  }
+  function updateInvItemsDirty() {
+    document.getElementById('inv-items-dirty').hidden = !invItemsDirty();
+  }
+
+  // 小数の文字列を確かめて、DB に送る形（末尾の 0 を除いた文字列）にする。
+  // 数として読めない・小数の桁が maxScale を超える・範囲外なら null
+  function normDecimal(str, maxScale, min, max) {
+    const s = String(str ?? '').trim();
+    const m = /^-?(\d+\.?\d*|\.\d+)(?:[eE]([+-]?\d+))?$/.exec(s);
+    if (!m || Math.abs(Number(m[2] ?? 0)) > 20) return null;   // parseDecimal は大きすぎる指数を 0 にするので、先に止める
+    let { n, d } = parseDecimal(s);
+    while (d > 1n && n % 10n === 0n) { n /= 10n; d /= 10n; }
+    const scale = d.toString().length - 1;
+    if (scale > maxScale) return null;
+    if (n < BigInt(min) * d || n > BigInt(max) * d) return null;
+    const neg = n < 0n, a = neg ? -n : n;
+    const ip = (a / d).toString();
+    const fp = scale ? '.' + (a % d).toString().padStart(scale, '0') : '';
+    return (neg ? '-' : '') + ip + fp;
+  }
+
+  // 表の行を確かめて、保存する形にする。{ items: [{ kind, name, qty, unit_price, taxable }], errors: [{ el, msg }] }
+  function collectInvItems() {
+    const items = [], errors = [];
+    document.querySelectorAll('#inv-extra-rows tr').forEach(tr => {
+      const kindEl = tr.querySelector('.ei-kind'), nameEl = tr.querySelector('.ei-name');
+      const qtyEl  = tr.querySelector('.ei-qty'),  priceEl = tr.querySelector('.ei-price');
+      const name = nameEl.value.trim();
+      if (!name && !qtyEl.value.trim() && !priceEl.value.trim()) return;   // 空の行は読み飛ばす
+      const kind = kindEl.value === 'transport' ? 'transport' : 'other';
+      if (name.length > 200) errors.push({ el: nameEl, msg: '品名は200文字までで入力してください' });
+      let qty = null, price = null;
+      if (!qtyEl.value.trim()) {
+        // type="number" に数として読めない文字を入れると value が空になる
+        errors.push({ el: qtyEl, msg: qtyEl.validity?.badInput ? '数量は数で入力してください' : '数量を入力してください' });
+      } else {
+        qty = normDecimal(qtyEl.value, 4, 0, 99999);
+        if (qty === null || Number(qty) <= 0) {
+          errors.push({ el: qtyEl, msg: '数量は0より大きく99,999以下、小数4桁までで入力してください' });
+          qty = null;
+        }
+      }
+      if (!priceEl.value.trim()) {
+        errors.push({ el: priceEl, msg: priceEl.validity?.badInput ? '単価は数で入力してください' : '単価を入力してください' });
+      } else {
+        price = normDecimal(priceEl.value, 2, -99999999, 99999999);
+        if (price === null) {
+          errors.push({ el: priceEl, msg: '単価は−99,999,999〜99,999,999、小数2桁までで入力してください' });
+        } else if (kind === 'transport' && price.startsWith('-')) {
+          errors.push({ el: priceEl, msg: '交通費の単価は0以上で入力してください（減額は「その他」で入力してください）' });
+          price = null;
+        }
+      }
+      if (qty !== null && price !== null) {
+        items.push({ kind, name, qty, unit_price: price,
+                     taxable: kind === 'transport' ? false : tr.querySelector('.ei-tax').value !== 'non' });
+      }
+    });
+    return { items, errors };
+  }
+
+  // 追加明細の見出しの月・期間が2か月にまたがるときの注意を出す
+  function renderInvItemsHeader() {
+    document.getElementById('inv-items-month').textContent = invItemsMonth ? `（${invMonthLabel(invItemsMonth)}）` : '';
+    const from = document.getElementById('inv-from').value, to = document.getElementById('inv-to').value;
+    const note = document.getElementById('inv-items-span-note');
+    const span = invItemsMonth && invItemsMonthOf(to) && invItemsMonthOf(to) !== invItemsMonth && from <= to;
+    note.textContent = span ? `期間が2か月以上にまたがっています。追加明細は ${invMonthLabel(invItemsMonth)}だけが請求書に載ります` : '';
+    note.hidden = !span;
+  }
+
+  function setInvItemsRowDisabled(tr, disabled) {
+    tr.querySelectorAll('input, select, button').forEach(el => {
+      el.disabled = disabled || (el.classList.contains('ei-tax') && el.dataset.fixed === '1');
+    });
+  }
+
+  // 締め・読み込みの状態に合わせて、入力欄とボタンを使える・使えないにする
+  function applyInvItemsState() {
+    const usable = invItemsLoaded && !invItemsClosed && !invItemsBusy;
+    document.getElementById('inv-items-closed').hidden = !(invItemsLoaded && invItemsClosed);
+    document.getElementById('inv-items-add').disabled  = !usable;
+    const saveBtn = document.getElementById('inv-items-save');
+    saveBtn.disabled = !usable;
+    saveBtn.textContent = invItemsBusy ? '保存中...' : '追加明細を保存';
+    document.querySelectorAll('#inv-extra-rows tr').forEach(tr => setInvItemsRowDisabled(tr, invItemsClosed || invItemsBusy));
+    updateInvItemsDirty();
+  }
+
+  function setInvItemsStatus(text) {
+    const el = document.getElementById('inv-items-status');
+    el.textContent = text || '';
+    el.hidden = !text;
+  }
+
+  // 表を空にして、何も読んでいない状態に戻す（ログアウト・期間（開始）が空のとき）
+  function clearInvoiceItems() {
+    invItemsLoadSeq++;   // 読み込み中の結果を捨てる
+    invItemsMonth = null; invItemsLoaded = false; invItemsClosed = false; invItemsSaved = '[]'; invItemsBusy = false;
+    document.getElementById('inv-extra-rows').innerHTML = '';
+    setInvItemsStatus('');
+    renderInvItemsHeader();
+    applyInvItemsState();
+  }
+
+  // その月の締めの状態を読む（2026年10月以前は締めの対象外なので読まない）
+  async function fetchInvItemsClosing(month) {
+    if (month < CLOSING_FIRST_MONTH + '-01') return { data: null, error: null };
+    try {
+      return await sb.from('kintai_closing').select('status')
+        .eq('user_id', currentUser.id).eq('month', month).maybeSingle();
+    } catch (e) {
+      return { data: null, error: e };
+    }
+  }
+  const isClosedStatus = s => s === 'submitted' || s === 'approved';
+
+  // 期間（開始）の月の明細と締めの状態を読み、表を作り直す（保存していない変更は消える）
+  async function loadInvoiceItems() {
+    const month = invItemsMonthOf(document.getElementById('inv-from').value);
+    if (!sb || !currentUser || currentRole === 'admin' || !month) { clearInvoiceItems(); return; }
+    const seq = ++invItemsLoadSeq;
+    invItemsMonth = month; invItemsLoaded = false; invItemsClosed = false;
+    document.getElementById('inv-extra-rows').innerHTML = '';
+    setInvItemsStatus('');
+    renderInvItemsHeader();
+    applyInvItemsState();
+
+    let itemsRes, closeRes;
+    try {
+      [itemsRes, closeRes] = await Promise.all([
+        sb.from('kintai_invoice_item')
+          .select('kind, name, qty::text, unit_price::text, taxable, sort_order')
+          .eq('user_id', currentUser.id).eq('month', month)
+          .order('sort_order', { ascending: true }).order('id', { ascending: true }),
+        fetchInvItemsClosing(month),
+      ]);
+    } catch (e) {
+      itemsRes = { data: null, error: e };
+    }
+    if (seq !== invItemsLoadSeq) return;   // 途中で月が変わった・ログアウトした
+
+    if (itemsRes.error) {
+      console.error('[InvItems] load error:', itemsRes.error.message || itemsRes.error);
+      setInvItemsStatus('追加明細を読み込めませんでした。画面を読み直してください（読み込めるまで、保存と請求書の作成はできません）');
+      applyInvItemsState();
+      return;
+    }
+    if (closeRes?.error) {
+      // 締めの状態が分からなくても、変更は DB のトリガーが止める（保存のときにエラーで分かる）
+      console.error('[InvItems] closing load error:', closeRes.error.message || closeRes.error);
+    }
+    invItemsClosed = isClosedStatus(closeRes?.data?.status);
+    invItemsLoaded = true;
+    (itemsRes.data || []).forEach(item => addInvoiceRow(item));
+    invItemsSaved = invItemsSnapshot();
+    applyInvItemsState();
+  }
+
+  // 締めの状態だけを読み直し、変わっていたら表を読み直す（提出・差し戻しの後）
+  async function refreshInvItemsClosed() {
+    if (!sb || !currentUser || currentRole === 'admin' || !invItemsMonth || !invItemsLoaded) return;
+    const month = invItemsMonth;
+    const res = await fetchInvItemsClosing(month);
+    if (month !== invItemsMonth || res.error) return;
+    if (isClosedStatus(res.data?.status) !== invItemsClosed) loadInvoiceItems();
+  }
+
+  // 表の明細を、その月の分として DB に保存する（その月の明細を全部置き換える）。保存できたら true
+  //   quiet: 成功のトーストを出さない（請求書の作成の前に保存するとき）
+  async function saveInvoiceItems(quiet = false) {
+    if (!sb || !currentUser || currentRole === 'admin') return false;
+    if (invItemsBusy) { showToast('追加明細を保存しています。終わってからもう一度押してください', true); return false; }
+    if (!invItemsMonth || !invItemsLoaded) {
+      showToast('追加明細を読み込めていないため保存できません。画面を読み直してください', true, 6000);
+      return false;
+    }
+    if (invItemsClosed) { showToast(INVOICE_ITEM_MESSAGES.invoice_item_month_closed, true, 6000); return false; }
+    clearFieldErrors(document.getElementById('inv-extra-rows'));
+    const { items, errors } = collectInvItems();
+    if (showFieldErrors(errors)) return false;
+    if (items.length > INV_ITEMS_MAX) { showToast(INVOICE_ITEM_MESSAGES.invoice_item_too_many, true, 6000); return false; }
+
+    const month = invItemsMonth;
+    const snap  = invItemsSnapshot();
+    invItemsBusy = true;
+    applyInvItemsState();
+    let error = null;
+    try {
+      ({ error } = await sb.rpc('save_kintai_invoice_items', { p_month: month, p_items: items }));
+    } catch (e) {
+      error = { message: e?.message || String(e) };
+    } finally {
+      invItemsBusy = false;
+      applyInvItemsState();
+    }
+    if (error) {
+      showToast(invoiceItemErrorText(error), true, 8000);
+      // 締めた月だった（別の画面で提出した）: 表を DB の中身に戻し、読むだけにする
+      if ((error.message || '').includes('invoice_item_month_closed') && month === invItemsMonth) loadInvoiceItems();
+      return false;
+    }
+    if (month === invItemsMonth) invItemsSaved = snap;   // 保存中に入力した分は、変更ありのまま残る
+    updateInvItemsDirty();
+    if (!quiet) showToast(`${invMonthLabel(month)}の追加明細を保存しました`);
+    return true;
+  }
+
+  // 期間が変わったとき。期間（開始）の月が変わり、保存していない変更があれば確かめてから読み直す
+  function onInvPeriodChanged() {
+    const fromEl = document.getElementById('inv-from'), toEl = document.getElementById('inv-to');
+    const month = invItemsMonthOf(fromEl.value);
+    if (month !== invItemsMonth && invItemsDirty()) {
+      if (!confirm('保存していない追加明細があります。破棄しますか？\n（キャンセルすると、期間を元に戻します）')) {
+        fromEl.value = invPeriodPrev.from;
+        toEl.value   = invPeriodPrev.to;
+        updateInvNoPrefix();
+        renderInvItemsHeader();
+        return;
+      }
+    }
+    invPeriodPrev = { from: fromEl.value, to: toEl.value };
+    updateInvNoPrefix();
+    if (month !== invItemsMonth) loadInvoiceItems();
+    else renderInvItemsHeader();
   }
 
   // ─── 請求書作成 ───────────────────────────────────────────
@@ -2964,6 +3315,8 @@ ${escHtml(r.memo || '')}</textarea></td>
   function renderInvWithholding(on) {
     document.getElementById('inv-withholding-text').textContent = on ? 'あり' : 'なし';
     document.getElementById('inv-withholding-note').hidden = !on;
+    // 追加明細の「税抜（源泉の計算用）」の列も、源泉徴収ありの人だけに出す
+    document.getElementById('inv-items-table').classList.toggle('show-wh', on);
   }
 
   // フォームの値を Supabase の profiles テーブルに保存（デバウンス付き）
@@ -3064,7 +3417,8 @@ ${escHtml(r.memo || '')}</textarea></td>
       }
     }
     setInvoiceDateDefaults();
-    document.getElementById('inv-extra-rows').innerHTML = '';
+    clearInvoiceItems();   // 追加明細の表を空にし、読み込み中の結果も捨てる
+    invPeriodPrev = { from: document.getElementById('inv-from').value, to: document.getElementById('inv-to').value };
     clearFieldErrors(document.getElementById('section-invoice'));
     renderInvWithholding(false);
     invFormUserId = null;
@@ -3073,18 +3427,31 @@ ${escHtml(r.memo || '')}</textarea></td>
   // ログインした本人の請求書の欄を用意する（setupAuthenticatedUser・saveProfile から呼ぶ）
   //   同じ人で呼ばれ直したとき（ログインの更新など）は、入力中の期間・追加明細を消さないよう DB の値だけ入れ直す
   function prepareInvoiceForm(profile) {
-    if (invFormUserId !== (currentUser?.id ?? null)) {
+    const changed = invFormUserId !== (currentUser?.id ?? null);
+    if (changed) {
       resetInvoiceForm();
       loadLocalInvSettings();
       invFormUserId = currentUser?.id ?? null;
     }
     applyInvoiceProfileToForm(profile);
+    if (changed) loadInvoiceItems();   // 期間（開始）の月の追加明細（税率が入った後に読み、税抜を出す）
   }
 
   (function initInvoiceForm() {
     // ログイン前なので日付の初期値だけ入れる（連番・支払期限・DB の値は、ログイン後に prepareInvoiceForm で入れる）
     setInvoiceDateDefaults();
-    document.getElementById('inv-from').addEventListener('change', updateInvNoPrefix);
+    invPeriodPrev = { from: document.getElementById('inv-from').value, to: document.getElementById('inv-to').value };
+    renderInvItemsHeader();
+    applyInvItemsState();
+    // 期間を変えたら、請求書番号の YYYYMM・追加明細の月を合わせる
+    document.getElementById('inv-from').addEventListener('change', onInvPeriodChanged);
+    document.getElementById('inv-to').addEventListener('change', onInvPeriodChanged);
+    // 税率を変えたら、追加明細の税抜（源泉の計算用）を計算し直す
+    document.getElementById('inv-tax').addEventListener('input', recalcAllExtraRows);
+    // 保存していない追加明細があれば、画面を閉じる・読み直す前に確かめる（文はブラウザが決める）
+    window.addEventListener('beforeunload', e => {
+      if (invItemsDirty()) { e.preventDefault(); e.returnValue = ''; }
+    });
 
     // 請求日を変更したら期間を前月1日〜前月末日に自動設定
     document.getElementById('inv-date').addEventListener('change', applyInvPeriodFromDate);
@@ -3110,7 +3477,7 @@ ${escHtml(r.memo || '')}</textarea></td>
     const [y, m] = invDate.split('-').map(Number);
     document.getElementById('inv-from').value = new Date(y, m - 2, 1).toLocaleDateString('sv');
     document.getElementById('inv-to').value   = new Date(y, m - 1, 0).toLocaleDateString('sv');
-    updateInvNoPrefix();
+    onInvPeriodChanged();   // 請求書番号の YYYYMM と、追加明細の月
   }
 
   // 請求書の必須項目（画面の並び順＝エラー時のフォーカス順）
@@ -3174,9 +3541,22 @@ ${escHtml(r.memo || '')}</textarea></td>
 
     if (!validateInvoiceInputs()) return;
 
+    // 追加明細：読めていない月では作らない。入力の確認は、窓を開く前にする
+    if (!invItemsLoaded || invItemsMonth !== invItemsMonthOf(from)) {
+      showToast('追加明細を読み込めていないため、請求書を作成できません。画面を読み直してください', true, 6000);
+      return;
+    }
+    const itemCheck = collectInvItems();
+    if (showFieldErrors(itemCheck.errors)) return;
+    if (itemCheck.items.length > INV_ITEMS_MAX) { showToast(INVOICE_ITEM_MESSAGES.invoice_item_too_many, true, 6000); return; }
+
+    // ポップアップを止められないよう、窓は保存を待つ前に開く
     const win = window.open('', '_blank');
     if (!win) { showToast('ポップアップがブロックされました。許可してください', true, 5000); return; }
     win.document.write('<html><body style="font-family:sans-serif;padding:40px;color:#666">データを読み込み中...</body></html>');
+
+    // 追加明細に保存していない変更があれば、先に保存する。保存できなければ作成しない
+    if (invItemsDirty() && !(await saveInvoiceItems(true))) { win.close(); return; }
 
     saveLocalInvSettings();
     saveInvProfileToSupabase();
@@ -3191,16 +3571,12 @@ ${escHtml(r.memo || '')}</textarea></td>
     const totalHrs = totalMin / 60;
     const subtotal = workSubtotal(totalMin, rate);
 
-    // 追加明細を収集
-    const extraItems = [];
-    document.querySelectorAll('#inv-extra-rows tr').forEach(tr => {
-      const name      = tr.querySelector('.ei-name')?.value.trim() || '';
-      const taxable   = tr.querySelector('.ei-tax')?.value !== 'non';
-      const qty       = parseFloat(tr.querySelector('.ei-qty')?.value) || 0;
-      const unitPrice = parseFloat(tr.querySelector('.ei-price')?.value) || 0;
-      const amount    = mulFloor(tr.querySelector('.ei-qty')?.value, tr.querySelector('.ei-price')?.value);
-      extraItems.push({ name, qty, unitPrice, amount, taxable });
-    });
+    // 追加明細（上で確かめた表の行。空の行は載せない）。金額は floor(数量 × 単価)
+    //   源泉徴収ありの人の交通費も、今までどおり非課税・税込の実費で計算する（税抜は画面に出すだけ）
+    const extraItems = itemCheck.items.map(i => ({
+      name: i.name, qty: Number(i.qty), unitPrice: Number(i.unit_price),
+      amount: mulFloor(i.qty, i.unit_price), taxable: i.taxable,
+    }));
 
     const taxableSubtotal    = (mainTaxable ? subtotal : 0) + extraItems.filter(i =>  i.taxable).reduce((s,i) => s + i.amount, 0);
     const nonTaxableSubtotal = (!mainTaxable ? subtotal : 0) + extraItems.filter(i => !i.taxable).reduce((s,i) => s + i.amount, 0);

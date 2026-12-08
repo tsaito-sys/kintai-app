@@ -564,6 +564,7 @@ CREATE TRIGGER kintai_compute_work_min
 --     ・本人による取り下げは 2026-11-19 になくした（取り下げの関数 2 つは下の 4. で消す）。
 --       状態 withdrawn・履歴の withdraw・列 withdrawn_at は、それより前のデータのために残す
 --     ・提出・承認・差し戻しとトリガーは、user_id と月の advisory lock で同時実行をそろえる
+--       （16. の追加明細のトリガーも同じ鍵を使う）
 --     ・履歴は kintai_closing_log（authenticated からは見えない。SQL Editor で見る）
 --     ・処理の本体は private の関数（あとで別システムからも使えるよう、操作する人・今日を引数で受け取る）。
 --       画面は public の submit / approve / return_kintai_closing を rpc で呼ぶ
@@ -1219,5 +1220,231 @@ $$;
 REVOKE ALL ON FUNCTION private.invoice_set_withholding(uuid, boolean, uuid) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.set_invoice_withholding(uuid, boolean)        FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.set_invoice_withholding(uuid, boolean)     TO authenticated;
+
+COMMIT;
+
+-- ============================================================
+-- 16. 月ごとの追加明細（請求書の交通費・その他）
+--     ・本人×暦月で public.kintai_invoice_item に置く（月は請求書の期間（開始）の月の1日）
+--         kind       'transport'（交通費。非課税・税込の実費・0 以上）か 'other'（その他。マイナスも可）
+--         name       品名（200 文字以内）
+--         qty        数量（0 より大きく 99,999 以下。小数 4 桁まで）
+--         unit_price 単価（−99,999,999〜99,999,999。小数 2 桁まで）
+--         taxable    課税区分（交通費は常に false）
+--         sort_order 並び順（0 から）
+--       金額 floor(数量 × 単価) は保存しない（画面と、あとの承認の SQL がそれぞれ計算する）
+--       numeric は桁数を指定しない（桁を超えた入力を黙って丸めないため）。桁の上限は CHECK で止める
+--     ・RLS：本人と管理者が読める。本人だけが自分の行を足す・書く・消す
+--     ・authenticated は SELECT・DELETE と、列ごとの INSERT・UPDATE（user_id・month は書き換えられない）
+--     ・締めた月（提出済・承認済）は、追加・編集・削除をトリガー kintai_invoice_item_guard で止める
+--         14. と同じ鍵（private.kintai_closing_lock_key）を共有で取り、同じ判定（private.kintai_month_is_closed）を使う。
+--         SQL Editor も含む。差し戻すと直せる。2026年10月以前の月は止めない
+--     ・画面は public.save_kintai_invoice_items(p_month, p_items) を rpc で 1 回呼ぶ
+--         SECURITY INVOKER。その月の自分の明細を全部消してから送られた行を入れる（1 つのトランザクション）。
+--         1 か月 50 行まで
+--     ・エラーの名前: invoice_item_month_closed（55000）・invoice_item_month_invalid（22023）・
+--       invoice_item_invalid（22023）・invoice_item_too_many（22023）
+--     既存環境への初回反映・確認・戻し方は
+--     supabase/migrations/20261207_kintai_invoice_item.sql を参照
+-- ============================================================
+BEGIN;
+
+CREATE TABLE IF NOT EXISTS public.kintai_invoice_item (
+  id          bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
+  user_id     uuid NOT NULL,                -- 本人
+  month       date NOT NULL,                -- その月の1日
+  kind        text NOT NULL,                -- transport / other
+  name        text NOT NULL DEFAULT '',     -- 品名
+  qty         numeric NOT NULL,             -- 数量
+  unit_price  numeric NOT NULL,             -- 単価（交通費は税込の実費）
+  taxable     boolean NOT NULL,             -- 課税区分（true＝課税）
+  sort_order  integer NOT NULL,             -- 並び順
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT kintai_invoice_item_pkey         PRIMARY KEY (id),
+  CONSTRAINT kintai_invoice_item_user_id_fkey FOREIGN KEY (user_id) REFERENCES auth.users(id),
+  CONSTRAINT kintai_invoice_item_month_chk    CHECK (extract(day FROM month) = 1),
+  CONSTRAINT kintai_invoice_item_kind_chk     CHECK (kind IN ('transport', 'other')),
+  CONSTRAINT kintai_invoice_item_name_len_chk CHECK (char_length(name) <= 200),
+  CONSTRAINT kintai_invoice_item_qty_chk
+    CHECK (qty > 0 AND qty <= 99999 AND qty = round(qty, 4)),
+  CONSTRAINT kintai_invoice_item_unit_price_chk
+    CHECK (unit_price >= -99999999 AND unit_price <= 99999999 AND unit_price = round(unit_price, 2)),
+  CONSTRAINT kintai_invoice_item_transport_chk
+    CHECK (kind <> 'transport' OR (taxable = false AND unit_price >= 0)),
+  CONSTRAINT kintai_invoice_item_sort_order_chk CHECK (sort_order >= 0)
+);
+
+CREATE INDEX IF NOT EXISTS kintai_invoice_item_user_month_idx
+  ON public.kintai_invoice_item (user_id, month, sort_order);
+
+COMMENT ON TABLE public.kintai_invoice_item IS
+  '請求書の追加明細（本人×暦月）。締めた月（提出済・承認済）は追加・編集・削除できない（トリガー kintai_invoice_item_guard）';
+COMMENT ON COLUMN public.kintai_invoice_item.month IS
+  'その月の1日（請求書の期間（開始）の月）';
+COMMENT ON COLUMN public.kintai_invoice_item.kind IS
+  'transport＝交通費（非課税・税込の実費・0 以上）、other＝その他';
+COMMENT ON COLUMN public.kintai_invoice_item.qty IS
+  '数量（0 より大きく 99,999 以下。小数 4 桁まで）';
+COMMENT ON COLUMN public.kintai_invoice_item.unit_price IS
+  '単価（円。−99,999,999〜99,999,999。小数 2 桁まで）。金額 floor(数量 × 単価) は保存しない';
+COMMENT ON COLUMN public.kintai_invoice_item.taxable IS
+  '課税区分（true＝課税）。交通費は常に false';
+COMMENT ON COLUMN public.kintai_invoice_item.sort_order IS
+  '並び順（0 から。save_kintai_invoice_items が配列の順に入れる）';
+
+ALTER TABLE public.kintai_invoice_item ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS kintai_invoice_item_select ON public.kintai_invoice_item;
+DROP POLICY IF EXISTS kintai_invoice_item_insert ON public.kintai_invoice_item;
+DROP POLICY IF EXISTS kintai_invoice_item_update ON public.kintai_invoice_item;
+DROP POLICY IF EXISTS kintai_invoice_item_delete ON public.kintai_invoice_item;
+CREATE POLICY kintai_invoice_item_select ON public.kintai_invoice_item
+  FOR SELECT TO authenticated
+  USING (
+    (SELECT auth.uid()) = user_id
+    OR ((SELECT auth.jwt()) -> 'app_metadata' ->> 'role') = 'admin'
+  );
+CREATE POLICY kintai_invoice_item_insert ON public.kintai_invoice_item
+  FOR INSERT TO authenticated
+  WITH CHECK ((SELECT auth.uid()) = user_id);
+CREATE POLICY kintai_invoice_item_update ON public.kintai_invoice_item
+  FOR UPDATE TO authenticated
+  USING ((SELECT auth.uid()) = user_id)
+  WITH CHECK ((SELECT auth.uid()) = user_id);
+CREATE POLICY kintai_invoice_item_delete ON public.kintai_invoice_item
+  FOR DELETE TO authenticated
+  USING ((SELECT auth.uid()) = user_id);
+
+-- 権限（REVOKE はテーブル単位の権限と、すでにある列ごとの権限を両方外す）
+REVOKE ALL ON TABLE public.kintai_invoice_item FROM PUBLIC, anon, authenticated;
+GRANT SELECT, DELETE ON TABLE public.kintai_invoice_item TO authenticated;
+GRANT INSERT (user_id, month, kind, name, qty, unit_price, taxable, sort_order)
+  ON public.kintai_invoice_item TO authenticated;
+GRANT UPDATE (kind, name, qty, unit_price, taxable, sort_order)
+  ON public.kintai_invoice_item TO authenticated;
+-- 自動採番は INSERT の権限だけで動く（sequence の権限は要らない）
+REVOKE ALL ON SEQUENCE public.kintai_invoice_item_id_seq FROM PUBLIC, anon, authenticated;
+
+-- 締めた月ならエラー（private.kintai_assert_month_open の明細版。月は date で受け取る）
+CREATE OR REPLACE FUNCTION private.kintai_invoice_item_assert_month_open(p_user_id uuid, p_month date)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_month date;
+BEGIN
+  IF p_user_id IS NULL OR p_month IS NULL THEN
+    RETURN;
+  END IF;
+  v_month := date_trunc('month', p_month)::date;
+  IF v_month < DATE '2026-11-01' THEN
+    RETURN;
+  END IF;
+
+  PERFORM pg_advisory_xact_lock_shared(private.kintai_closing_lock_key(p_user_id, v_month));
+
+  IF private.kintai_month_is_closed(p_user_id, to_char(v_month, 'YYYY-MM-DD')) THEN
+    RAISE EXCEPTION '%年%月は締め（提出済・承認済）のため、追加明細を追加・編集・削除できません（invoice_item_month_closed）',
+      extract(year FROM v_month), extract(month FROM v_month)
+      USING ERRCODE = '55000';
+  END IF;
+END;
+$$;
+
+-- トリガー：INSERT は新しい行の月、DELETE は消す行の月、UPDATE は前と後の両方の月を確かめる。
+--           UPDATE のときは updated_at を今の日時にする
+CREATE OR REPLACE FUNCTION public.kintai_invoice_item_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF TG_OP IN ('UPDATE', 'DELETE') THEN
+    PERFORM private.kintai_invoice_item_assert_month_open(OLD.user_id, OLD.month);
+  END IF;
+  IF TG_OP IN ('INSERT', 'UPDATE') THEN
+    PERFORM private.kintai_invoice_item_assert_month_open(NEW.user_id, NEW.month);
+  END IF;
+
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+  IF TG_OP = 'UPDATE' THEN
+    NEW.updated_at := now();
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION private.kintai_invoice_item_assert_month_open(uuid, date) FROM PUBLIC, anon, authenticated;
+-- トリガーとして呼ばれるときは EXECUTE 権限を確かめないので、直接は呼べないようにする
+REVOKE ALL ON FUNCTION public.kintai_invoice_item_guard() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS kintai_invoice_item_guard ON public.kintai_invoice_item;
+CREATE TRIGGER kintai_invoice_item_guard
+  BEFORE INSERT OR UPDATE OR DELETE ON public.kintai_invoice_item
+  FOR EACH ROW EXECUTE FUNCTION public.kintai_invoice_item_guard();
+
+-- 保存（その月の自分の明細を全部消してから、p_items の行を入れる。入れた行数を返す）
+CREATE OR REPLACE FUNCTION public.save_kintai_invoice_items(p_month date, p_items jsonb)
+RETURNS integer
+LANGUAGE plpgsql
+VOLATILE
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+DECLARE
+  v_uid   uuid := auth.uid();
+  v_count integer;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'ログインしていません。再ログインしてください'
+      USING ERRCODE = '42501';
+  END IF;
+  IF p_month IS NULL OR extract(day FROM p_month) <> 1 THEN
+    RAISE EXCEPTION '追加明細の月を、その月の1日で指定してください（invoice_item_month_invalid）'
+      USING ERRCODE = '22023';
+  END IF;
+  -- OR の評価順は決まっていないため、配列かどうかを確かめてから長さ・中身を見る
+  IF p_items IS NULL OR jsonb_typeof(p_items) <> 'array' THEN
+    RAISE EXCEPTION '追加明細の形式が正しくありません（配列ではありません）（invoice_item_invalid）'
+      USING ERRCODE = '22023';
+  END IF;
+  IF jsonb_array_length(p_items) > 50 THEN
+    RAISE EXCEPTION '追加明細は 1 か月 50 行までです（invoice_item_too_many）'
+      USING ERRCODE = '22023';
+  END IF;
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(p_items) AS e(v) WHERE jsonb_typeof(e.v) <> 'object') THEN
+    RAISE EXCEPTION '追加明細の形式が正しくありません（行がオブジェクトではありません）（invoice_item_invalid）'
+      USING ERRCODE = '22023';
+  END IF;
+
+  DELETE FROM public.kintai_invoice_item AS i
+  WHERE i.user_id = v_uid AND i.month = p_month;
+
+  INSERT INTO public.kintai_invoice_item (user_id, month, kind, name, qty, unit_price, taxable, sort_order)
+  SELECT v_uid, p_month, r.kind, coalesce(r.name, ''), r.qty, r.unit_price, r.taxable, (t.ord - 1)::integer
+  FROM jsonb_array_elements(p_items) WITH ORDINALITY AS t(v, ord)
+  CROSS JOIN LATERAL jsonb_to_record(t.v) AS r(
+    kind       text,
+    name       text,
+    qty        numeric,
+    unit_price numeric,
+    taxable    boolean
+  )
+  ORDER BY t.ord;
+
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.save_kintai_invoice_items(date, jsonb) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.save_kintai_invoice_items(date, jsonb) TO authenticated;
 
 COMMIT;
