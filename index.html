@@ -711,11 +711,11 @@
       </div>
       <div class="form-group">
         <label>開始日</label>
-        <input type="date" id="filter-from" onchange="loadRecords()" />
+        <input type="date" id="filter-from" onchange="onFilterDateChange()" />
       </div>
       <div class="form-group">
         <label>終了日</label>
-        <input type="date" id="filter-to" onchange="loadRecords()" />
+        <input type="date" id="filter-to" onchange="onFilterDateChange()" />
       </div>
       <div class="form-group" id="filter-user-group" style="display:none">
         <label>ユーザー</label>
@@ -1115,7 +1115,7 @@
       // async にすると signInWithPassword が DB 問い合わせ完了まで
       // resolve されず「ログイン中...」で固まる。
       sb.auth.onAuthStateChange((event, session) => {
-        console.log('[Auth] event:', event, '/ user:', session?.user?.email ?? '(none)');
+        console.log('[Auth] event:', event);
 
         if (event === 'PASSWORD_RECOVERY') {
           currentUser = session?.user || null;
@@ -1187,7 +1187,7 @@
 
     console.log('[Auth] Individual – fetching profile id:', currentUser.id);
     const { data: rows, error: pErr } = await sb.from('profiles').select('*').eq('id', currentUser.id);
-    console.log('[Auth] profile result – rows:', JSON.stringify(rows), '/ error:', pErr?.message ?? 'none');
+    if (pErr) console.error('[Auth] profile load error:', pErr.message);   // rows（住所・口座など）は出さない
     const profile = rows?.[0] ?? null;
 
     if (!profile) {
@@ -1196,7 +1196,7 @@
       return;
     }
 
-    console.log('[Auth] Profile found:', profile.name, '– showing main screen');
+    console.log('[Auth] Profile found – showing main screen');
     currentProfile = profile;
     applyRoleUI();
     prepareInvoiceForm(profile);
@@ -2515,6 +2515,13 @@ ${escHtml(r.memo || '')}</textarea></td>
     const y = Number(ySel.value) || base.y;
     const m = Number(mSel.value) || base.m;
     setFilterMonth(y, m);
+    loadRecords();
+  }
+
+  // 開始日・終了日の欄を変えたとき。キーボードで打っている途中は値が一時的に空になることがあるので、
+  // どちらかが空なら読み直さない（loadRecords は空なら今月を入れるため、打っている途中で今月に戻ってしまう）
+  function onFilterDateChange() {
+    if (!document.getElementById('filter-from').value || !document.getElementById('filter-to').value) return;
     loadRecords();
   }
 
@@ -3926,7 +3933,6 @@ function dlPDF() {
     const email    = document.getElementById('login-email').value.trim();
     const password = document.getElementById('login-password').value;
     const errEl    = document.getElementById('login-error');
-    console.log('[Login] email:', email, '/ password length:', password.length);
 
     if (!email || !password) {
       errEl.textContent = 'メールアドレスとパスワードを入力してください'; return;
