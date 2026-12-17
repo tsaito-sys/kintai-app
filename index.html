@@ -737,6 +737,7 @@
       <span class="closing-actions">
         <button type="button" class="btn btn-primary" id="closing-submit-btn" onclick="submitClosing()" hidden>締める（提出）</button>
         <button type="button" class="btn btn-secondary" id="closing-notify-btn" onclick="notifyClosing()" hidden>Slack に通知する</button>
+        <button type="button" class="btn btn-primary" id="closing-invoice-btn" onclick="openSnapshotInvoice()" hidden>請求書を出す</button>
         <button type="button" class="btn btn-primary" id="closing-approve-btn" onclick="approveClosing()" hidden>承認</button>
         <button type="button" class="btn btn-secondary" id="closing-return-btn" onclick="returnClosing()" hidden>差し戻し</button>
       </span>
@@ -832,7 +833,7 @@
           <span id="inv-withholding-text">なし</span>
           <span style="font-size:0.8rem;color:#718096">（管理者が設定します。ここでは変更できません）</span>
         </div>
-        <div id="inv-withholding-note" hidden style="font-size:0.8rem;color:#b7791f">源泉徴収の計算は、承認後の請求書（準備中）で反映します</div>
+        <div id="inv-withholding-note" hidden style="font-size:0.8rem;color:#b7791f">源泉徴収の計算は、承認後の請求書（締めの帯の「請求書を出す」）で反映します</div>
       </div>
       <div class="form-group full">
         <label for="inv-note">備考</label>
@@ -1739,6 +1740,7 @@ ${escHtml(r.memo || '')}</textarea></td>
   //     締めのルールの判定は DB が行い、画面は先に分かる理由を出すだけ。
   //     提出後に本人は取り消せない（取り下げは 2026-11-19 になくした）。直すときは管理者の差し戻し
   const CLOSING_FIRST_MONTH = '2026-11';            // 締めの対象は 2026年11月分から
+  const INVOICE_SNAPSHOT_FIRST_MONTH = '2026-12';   // 請求書の控えは 2026年12月分から（11月分は承認済でも控えなし）
   // 作業内容が「空」: DB（kintai_closing_submit）と同じ文字だけでできている
   // （JavaScript の \s は DB より広いので使わない）
   const BLANK_MEMO_RE = /^[ \t\n\r\v\f　 ]*$/;
@@ -1807,6 +1809,8 @@ ${escHtml(r.memo || '')}</textarea></td>
     if (currentRole === 'admin') { renderAdminClosingBar(); return; }
     const bar = document.getElementById('closing-bar');
     document.getElementById('closing-invoice').hidden = true;   // 請求書の見込み・控えは管理者の帯だけ
+    const invBtn = document.getElementById('closing-invoice-btn');
+    invBtn.hidden = true;
     document.getElementById('closing-approve-btn').hidden = true;
     document.getElementById('closing-return-btn').hidden = true;
     const notifyBtn = document.getElementById('closing-notify-btn');
@@ -1841,6 +1845,8 @@ ${escHtml(r.memo || '')}</textarea></td>
     } else if (status === 'approved') {
       badge.textContent = '承認済';
       msgEl.textContent = `承認 ${formatReportedAt(c.approved_at)}。直す場合は管理者に差し戻しを依頼してください`;
+      // 請求書の控えは 2026年12月分から（11月分は控えがなく、「請求書作成」から出す）
+      if (ymKey(y, m) >= INVOICE_SNAPSHOT_FIRST_MONTH) invBtn.hidden = false;
     } else {
       const returned = status === 'returned';
       badge.textContent = returned ? '差し戻し' : '未提出';
@@ -2063,6 +2069,7 @@ ${escHtml(r.memo || '')}</textarea></td>
     const apBtn  = document.getElementById('closing-approve-btn');
     const rtBtn  = document.getElementById('closing-return-btn');
     document.getElementById('closing-notify-btn').hidden = true;   // 通知は本人の帯だけ
+    document.getElementById('closing-invoice-btn').hidden = true;  // 控えの請求書は本人の帯だけ
     subBtn.hidden = true;
     apBtn.hidden = true;
     rtBtn.hidden = true;
@@ -3525,13 +3532,14 @@ ${escHtml(r.memo || '')}</textarea></td>
     document.getElementById('inv-invno-prefix').textContent = prefix;
   }
 
-  // 請求日は今日、期間は前月1日〜前月末日、支払期限は翌々月末にする
+  // 請求日は今日、期間は前月1日〜前月末日、支払期限は期間の月の翌月末（＝今月末）にする
+  //   請求書の控えの支払期限（締めの月の翌月末）と同じ決まり
   function setInvoiceDateDefaults() {
     const now = new Date();
     document.getElementById('inv-date').value     = now.toLocaleDateString('sv');
     document.getElementById('inv-from').value     = new Date(now.getFullYear(), now.getMonth() - 1, 1).toLocaleDateString('sv');
     document.getElementById('inv-to').value       = new Date(now.getFullYear(), now.getMonth(), 0).toLocaleDateString('sv');
-    document.getElementById('inv-due-date').value = new Date(now.getFullYear(), now.getMonth() + 2, 0).toLocaleDateString('sv');
+    document.getElementById('inv-due-date').value = new Date(now.getFullYear(), now.getMonth() + 1, 0).toLocaleDateString('sv');
     updateInvNoPrefix();
   }
 
@@ -3692,6 +3700,11 @@ ${escHtml(r.memo || '')}</textarea></td>
     if (!win) { showToast('ポップアップがブロックされました。許可してください', true, 5000); return; }
     win.document.write('<html><body style="font-family:sans-serif;padding:40px;color:#666">データを読み込み中...</body></html>');
 
+    // 期間に、請求書の控えのある月（承認済）が少しでもかかっていれば作らない（控えの請求書は締めの帯から出す）
+    //   控えがあるかを読めなかったときも作らない
+    const snapBlock = await invoiceSnapshotBlockReason(from, to);
+    if (snapBlock) { win.close(); showToast(snapBlock, true, 7000); return; }
+
     // 追加明細に保存していない変更があれば、先に保存する。保存できなければ作成しない
     if (invItemsDirty() && !(await saveInvoiceItems(true))) { win.close(); return; }
 
@@ -3710,8 +3723,9 @@ ${escHtml(r.memo || '')}</textarea></td>
 
     // 追加明細（上で確かめた表の行。空の行は載せない）。金額は floor(数量 × 単価)
     //   源泉徴収ありの人の交通費も、今までどおり非課税・税込の実費で計算する（税抜は画面に出すだけ）
+    //   数量・単価は入力の文字のまま表示する（丸めない）
     const extraItems = itemCheck.items.map(i => ({
-      name: i.name, qty: Number(i.qty), unitPrice: Number(i.unit_price),
+      name: i.name, qtyText: i.qty, unitPriceText: i.unit_price,
       amount: mulFloor(i.qty, i.unit_price), taxable: i.taxable,
     }));
 
@@ -3724,13 +3738,19 @@ ${escHtml(r.memo || '')}</textarea></td>
     const invNoSeq    = g('inv-invno-seq') || '001';
     const invNo       = invNoPrefix + '-' + invNoSeq;
 
+    // 2026年12月以降の月にかかる請求書は、承認前の下書き（控えではない）と窓の上の帯に出す（印刷には出ない）
+    const notices = to.slice(0, 7) >= INVOICE_SNAPSHOT_FIRST_MONTH
+      ? ['承認前の下書きです（請求書の控えではありません）。承認されたら、勤怠一覧の締めの帯の「請求書を出す」から出してください']
+      : [];
+
     const html = buildInvoiceHTML({
       invNo, client, issuer, invDate, dueDate, from, to,
       totalMin, totalHrs, rate, taxRate, mainTaxable,
       subtotal, taxableSubtotal, nonTaxableSubtotal, tax, total,
       extraItems,
       zip, address, tel, email, invoiceReg, note,
-      bank, branch, branchNo, accountType, accountNo, accountName
+      bank, branch, branchNo, accountType, accountNo, accountName,
+      notices
     });
 
     win.document.open();
@@ -3738,32 +3758,156 @@ ${escHtml(r.memo || '')}</textarea></td>
     win.document.close();
   }
 
+  const INVOICE_SNAPSHOT_APPROVED_MSG = 'この月は承認済です。勤怠一覧の締めの帯の「請求書を出す」から出してください';
+
+  // 「請求書作成」で作ってよいか：期間にかかる月に有効な控え（承認済）があれば、止める理由を返す。なければ null
+  async function invoiceSnapshotBlockReason(from, to) {
+    const a = from.slice(0, 7) + '-01', b = to.slice(0, 7) + '-01';
+    try {
+      const { data, error } = await sb.from('kintai_invoice_snapshot').select('month')
+        .eq('user_id', currentUser.id).is('voided_at', null)
+        .gte('month', a < b ? a : b).lte('month', a < b ? b : a).limit(1);
+      if (error) throw error;
+      return data?.length ? INVOICE_SNAPSHOT_APPROVED_MSG : null;
+    } catch (e) {
+      console.error('[Invoice] snapshot check error:', e.message || e);
+      return '承認済の月か（請求書の控えがあるか）を確かめられなかったため、作成できません。画面を読み直してください';
+    }
+  }
+
+  // 承認済の月の請求書を、請求書の控え（kintai_invoice_snapshot）の値だけで出す（本人の締めの帯の「請求書を出す」）
+  //   控えは押したときに読む（差し戻しで無効になった控えは出さない）。金額は計算し直さない
+  async function openSnapshotInvoice() {
+    if (!sb || !currentUser || currentRole === 'admin' || !closingMonth) return;
+    const { y, m } = closingMonth;
+    const month = `${ymKey(y, m)}-01`;
+
+    // ポップアップを止められないよう、窓は読み込みを待つ前に開く
+    const win = window.open('', '_blank');
+    if (!win) { showToast('ポップアップがブロックされました。許可してください', true, 5000); return; }
+    win.document.write('<html><body style="font-family:sans-serif;padding:40px;color:#666">データを読み込み中...</body></html>');
+
+    let snap = null;
+    try {
+      const { data, error } = await sb.from('kintai_invoice_snapshot')
+        .select('invoice_no, issue_date, due_date, withholding, work_amount, taxable_subtotal, nontaxable_subtotal, ' +
+                'tax, total, withholding_tax, billed, data, calc_version')
+        .eq('user_id', currentUser.id).eq('month', month).is('voided_at', null).maybeSingle();
+      if (error) throw error;
+      snap = data;
+    } catch (e) {
+      console.error('[Invoice] snapshot load error:', e.message || e);
+      win.close();
+      showToast('請求書の控えを読み込めませんでした。画面を読み直してください', true, 6000);
+      return;
+    }
+    if (!snap) {
+      win.close();
+      showToast(`${y}年${m}月分の請求書の控えがありません（差し戻された可能性があります）。画面を読み直してください`, true, 6000);
+      return;
+    }
+    // 控えの形（計算の版）はこの画面が知っている 1 だけ。新しい形の控えは出さない
+    if (Number(snap.calc_version) !== 1 || !snap.data || typeof snap.data !== 'object') {
+      win.close();
+      showToast('この請求書の控えは、この画面では出せません（控えの形が新しいため）。画面を読み直してください', true, 6000);
+      return;
+    }
+
+    win.document.open();
+    win.document.write(buildInvoiceHTML(invoiceArgsFromSnapshot(snap)));
+    win.document.close();
+  }
+
+  // 控えの行 → buildInvoiceHTML の引数（値は控えのまま。空の文字の項目は空のまま出す）
+  function invoiceArgsFromSnapshot(snap) {
+    const d = snap.data, issuer = d.issuer || {}, bank = d.bank || {}, work = d.work || {};
+    const s = v => (v == null ? '' : String(v));
+    const extraItems = (d.items || []).map(it => {
+      // 源泉ありで業務委託費が課税の人の交通費は、控えでは税抜・課税で入っている（private.kintai_invoice_build と同じ条件）。
+      // 数量 × 単価（税込の実費）と金額が合わないので、「品名（税抜）　1　単価＝金額」で出す
+      if (it.kind === 'transport' && d.withholding && d.main_taxable) {
+        return { name: `${s(it.name) || '交通費'}（税抜）`, qtyText: '1', unitPriceText: s(it.invoice_amount),
+                 amount: Number(it.invoice_amount), taxable: it.invoice_taxable === true };
+      }
+      return { name: s(it.name), qtyText: s(it.qty), unitPriceText: s(it.unit_price),
+               amount: Number(it.invoice_amount), taxable: it.invoice_taxable === true };
+    });
+    const missing = Array.isArray(d.checks?.missing) ? d.checks.missing : [];
+    return {
+      invNo: s(snap.invoice_no), client: s(d.client), issuer: s(issuer.name),
+      invDate: s(snap.issue_date), dueDate: s(snap.due_date), from: s(d.period_from), to: s(d.period_to),
+      totalMin: Number(work.total_work_min) || 0, rate: Number(work.rate) || 0,
+      taxRate: Number(d.tax_rate), mainTaxable: d.main_taxable === true,
+      subtotal: Number(snap.work_amount), taxableSubtotal: Number(snap.taxable_subtotal),
+      nonTaxableSubtotal: Number(snap.nontaxable_subtotal), tax: Number(snap.tax), total: Number(snap.total),
+      extraItems,
+      zip: s(issuer.zip), address: s(issuer.address), tel: s(issuer.tel), email: s(issuer.email),
+      invoiceReg: s(issuer.invoice_reg), note: s(d.note),
+      bank: s(bank.bank), branch: s(bank.branch), branchNo: s(bank.branch_no), accountType: s(bank.account_type),
+      accountNo: s(bank.account_no), accountName: s(bank.account_name),
+      withholding: snap.withholding === true, withholdingTax: Number(snap.withholding_tax), billed: Number(snap.billed),
+      withholdingRateBp: Number(d.withholding_rate_bp) || 1021,
+      notices: missing.length ? [`未設定の項目：${missing.join('、')}`] : [],
+    };
+  }
+
+  // 小数の文字（例 "-1234.5600"）を表示用に：整数の部分を3桁区切り、小数の末尾の 0 は消す。丸めない
+  //   形が読めない値は、そのままの文字を返す
+  function fmtDecimalText(v) {
+    const mt = /^([+-]?)(\d+)(?:\.(\d*))?$/.exec(String(v ?? '').trim());
+    if (!mt) return { neg: false, body: String(v ?? '') };
+    const int  = mt[2].replace(/^0+(?=\d)/, '').replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    const frac = (mt[3] || '').replace(/0+$/, '');
+    const body = int + (frac ? '.' + frac : '');
+    return { neg: mt[1] === '-' && body !== '0', body };
+  }
+  // 金額・単価の表示。マイナスは「-¥2,000」の形（sp は ¥ と数字の間の空白）
+  function fmtYenText(v, sp = '') {
+    const { neg, body } = fmtDecimalText(v);
+    return `${neg ? '-' : ''}¥${sp}${body}`;
+  }
+
   function buildInvoiceHTML({ invNo, client, issuer, invDate, dueDate, from, to,
       totalMin, totalHrs, rate, taxRate, mainTaxable,
       subtotal, taxableSubtotal, nonTaxableSubtotal, tax, total,
       extraItems,
       zip, address, tel, email, invoiceReg, note,
-      bank, branch, branchNo, accountType, accountNo, accountName }) {
+      bank, branch, branchNo, accountType, accountNo, accountName,
+      // 源泉徴収（控えから出すときだけ。withholdingRateBp は 1 万分の 1：1021 → 10.21%）
+      withholding = false, withholdingTax = 0, billed = 0, withholdingRateBp = 1021,
+      // 窓の上の帯に出す案内（印刷には出ない）
+      notices = [] }) {
 
     const h  = s => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
     const fd = d => d ? d.replace(/-/g, '/') : '';
-    const fm = n => Math.round(n).toLocaleString('ja-JP');
+    // 金額・単価：丸めずに3桁区切り。マイナスは「-¥2,000」（sp は ¥ のあとの空白）
+    const yen = (n, sp = '') => fmtYenText(String(n), sp);
     const fmin = m => { const hh=Math.floor(m/60),mm=m%60; return `${hh}時間${mm>0?mm+'分':''}`; };
 
-    const fromAddr = [zip ? `〒${h(zip)}` : '', h(address)].filter(Boolean).join('　');
+    issuer = issuer || ''; client = client || '';   // 控えの空の項目（null）は空の文字で出す
     const bankLine = [h(bank), h(branch), branchNo?`（${h(branchNo)}）`:'', h(accountType), h(accountNo), h(accountName)].filter(Boolean).join('　');
 
     const _fromDate = from ? new Date(from) : new Date(invDate || Date.now());
     const _issuerCompact = issuer.replace(/[ 　]/g, '');
     const _pdfTitle = `【${_issuerCompact}】${_fromDate.getFullYear()}年${_fromDate.getMonth()+1}月分御請求書_${client}御中`;
 
+    // 消費税の行はいつも出す。課税小計が 0 のときは「消費税（0%）」
+    const taxLabelRate = Number(taxableSubtotal) === 0 ? 0 : taxRate;
+    // 上の大きな「ご請求金額」：源泉ありは差引ご請求金額
+    const headAmount = withholding ? billed : total;
+    const headNote   = withholding ? '（税込・源泉徴収後）' : '（税込）';
+    const whRateText = fmtDecimalText((Number(withholdingRateBp) / 100).toFixed(2)).body;   // 1021 → 10.21
+
+    const noticeHtml = (notices || []).length
+      ? `<div class="notice-bar">${notices.map(n => `<div>${h(n)}</div>`).join('')}</div>` : '';
+
     const extraRows = (extraItems || []).map((item, i) => `
       <tr>
         <td>${h(item.name) || `品目${i + 2}`}</td>
-        <td class="r">${item.qty}</td>
-        <td class="r">¥${fm(item.unitPrice)}</td>
+        <td class="r">${h(fmtDecimalText(item.qtyText).neg ? '-' : '')}${h(fmtDecimalText(item.qtyText).body)}</td>
+        <td class="r">${h(fmtYenText(item.unitPriceText))}</td>
         <td class="c">${item.taxable ? '課税' : '非課税'}</td>
-        <td class="r">¥${fm(item.amount)}</td>
+        <td class="r">${h(yen(item.amount))}</td>
       </tr>`).join('');
     const emptyCount = Math.max(0, 2 - (extraItems || []).length);
     const emptyRows = Array(emptyCount).fill('<tr><td>&nbsp;</td><td class="r"></td><td class="r"></td><td class="c"></td><td class="r"></td></tr>').join('');
@@ -3781,6 +3925,7 @@ ${escHtml(r.memo || '')}</textarea></td>
   .tb-pdf{background:white;color:#2b6cb0}
   .tb-print{background:#ebf8ff;color:#2b6cb0}
   .tb-label{color:rgba(255,255,255,0.8);font-size:13px;margin-left:auto}
+  .notice-bar{background:#fffbeb;border-bottom:1px solid #f6e05e;color:#744210;padding:8px 20px;font-size:13px;line-height:1.6}
   #inv-outer{max-width:780px;margin:24px auto;border-top:19px solid #333;border-bottom:19px solid #333}
   #inv{padding:36px 44px}
 
@@ -3810,8 +3955,8 @@ ${escHtml(r.memo || '')}</textarea></td>
   table.det td.c{text-align:center}
 
   .sum-wrap{display:flex;justify-content:flex-end;margin-bottom:24px}
-  table.sum{width:280px;border-collapse:collapse}
-  table.sum td{padding:7px 12px;border-bottom:1px solid #e2e8f0;font-size:13.5px}
+  table.sum{width:auto;min-width:280px;border-collapse:collapse}
+  table.sum td{padding:7px 12px;border-bottom:1px solid #e2e8f0;font-size:13.5px;white-space:nowrap}
   table.sum .l{color:#666}
   table.sum .r{text-align:right;font-variant-numeric:tabular-nums}
   table.sum .tot td{background:#f0f0f0;color:#333;font-weight:700;font-size:15px;border:1px solid #ccc;padding:9px 12px}
@@ -3822,7 +3967,7 @@ ${escHtml(r.memo || '')}</textarea></td>
   .inv-note-sec p{font-size:12px;color:#444;white-space:pre-wrap;line-height:1.8}
 
   @media print{
-    .toolbar{display:none!important}
+    .toolbar,.notice-bar{display:none!important}
     @page{size:A4;margin:0}
     body{margin:0;padding:0}
     #inv-outer{max-width:100%;width:100%;margin:0;border-top:19px solid #333;border-bottom:19px solid #333;height:297mm;display:flex;flex-direction:column}
@@ -3837,6 +3982,7 @@ ${escHtml(r.memo || '')}</textarea></td>
   <button class="tb-print" onclick="window.print()">印刷</button>
   <span class="tb-label">請求書 ${h(invNo)}</span>
 </div>
+${noticeHtml}
 
 <div id="inv-outer">
 <div id="inv">
@@ -3853,7 +3999,7 @@ ${escHtml(r.memo || '')}</textarea></td>
       <div class="inv-msg">下記の通りご請求申し上げます。</div>
       <div class="inv-amount-area">
         <div class="inv-amount-label">ご請求金額</div>
-        <div class="inv-amount-value">¥ ${fm(total)}<span class="inv-amount-note">（税込）</span></div>
+        <div class="inv-amount-value">${yen(headAmount, ' ')}<span class="inv-amount-note">${headNote}</span></div>
       </div>
       ${dueDate ? `<div class="inv-due">お支払い期限：${fd(dueDate)}</div>` : ''}
     </div>
@@ -3874,9 +4020,9 @@ ${escHtml(r.memo || '')}</textarea></td>
       <tr>
         <td>1. 業務委託費（${fd(from)} 〜 ${fd(to)}）</td>
         <td class="r">${fmin(totalMin)}</td>
-        <td class="r">¥${fm(rate)} / h</td>
+        <td class="r">${yen(rate)} / h</td>
         <td class="c">${mainTaxable ? '課税' : '非課税'}</td>
-        <td class="r">¥${fm(subtotal)}</td>
+        <td class="r">${yen(subtotal)}</td>
       </tr>
       ${extraRows}
       ${emptyRows}
@@ -3884,10 +4030,12 @@ ${escHtml(r.memo || '')}</textarea></td>
   </table>
   <div class="sum-wrap">
     <table class="sum">
-      <tr><td class="l">課税小計</td><td class="r">¥ ${fm(taxableSubtotal)}</td></tr>
-      <tr><td class="l">非課税小計</td><td class="r">¥ ${fm(nonTaxableSubtotal)}</td></tr>
-      <tr><td class="l">消費税（${taxRate}%）</td><td class="r">¥ ${fm(tax)}</td></tr>
-      <tr class="tot"><td>合計金額</td><td class="r">¥ ${fm(total)}</td></tr>
+      <tr><td class="l">課税小計</td><td class="r">${yen(taxableSubtotal, ' ')}</td></tr>
+      <tr><td class="l">非課税小計</td><td class="r">${yen(nonTaxableSubtotal, ' ')}</td></tr>
+      <tr><td class="l">消費税（${h(String(taxLabelRate))}%）</td><td class="r">${yen(tax, ' ')}</td></tr>
+      <tr class="tot"><td>合計金額</td><td class="r">${yen(total, ' ')}</td></tr>${withholding ? `
+      <tr><td class="l">源泉徴収税額（${whRateText}%）</td><td class="r">${yen(-Number(withholdingTax), ' ')}</td></tr>
+      <tr class="tot"><td>差引ご請求金額</td><td class="r">${yen(billed, ' ')}</td></tr>` : ''}
     </table>
   </div>
 
