@@ -37,7 +37,8 @@
 --   S4  追加明細の「源泉の対象外」の列・CHECK・列ごとの権限
 --   S5  関数（SECURITY DEFINER / INVOKER・search_path・実行できる人・承認と差し戻しが置き換わっている）
 --   S6  承認で入る控えの中身と金額（源泉あり・なし、業務委託費が非課税、税率 8%、未設定、0・マイナス・100 万円）
---   S7  差し戻し・再承認（前の控えは無効で残る。番号は 002）
+--   S7  差し戻し・再承認（前の控えは無効で残る。番号は初回が YYYYMM-001、再承認は YYYYMM-001-2、-3…。
+--       4-6（20261217_kintai_invoice_revision.sql）の実行後の番号。4-6 より前は YYYYMM-002）
 --   S8  控えを読める人・書けない人、見込みの関数
 --   S9  追加明細の「源泉の対象外」の印（保存・CHECK・締めた月）
 --   S0  承認済の 2026年11月分に控えがない・テストの行が残っていない
@@ -435,7 +436,7 @@ BEGIN
                          WHERE user_id = '{uid}' AND month = '2099-01-01' AND voided_at IS NULL) || ' ' ||
                        (SELECT count(*) FILTER (WHERE voided_at IS NULL) || ' ' || count(*)
                           FROM public.kintai_invoice_snapshot WHERE user_id = '{uid}' AND month = '2099-01-01')$q$],
-       '2 209901-002 1 2'),
+       '2 209901-001-2 1 2'),   -- 4-6（20261217_kintai_invoice_revision.sql）で枝番に。前は 209901-002
       ('S7', '再承認の前に源泉を「なし」にした：前の控えは前の金額のまま残る（回数:源泉:無効）',
        c_base || ARRAY[c_items_a, c_submit, c_approve, c_return, c_wh_off, c_submit, c_approve,
              $q$SELECT string_agg(seq || ':' || withholding_tax || ':' || (voided_at IS NOT NULL)::text, ',' ORDER BY seq)

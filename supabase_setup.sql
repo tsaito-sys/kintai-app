@@ -930,11 +930,12 @@ BEGIN
   VALUES (v_row.id, p_user_id, p_month, 'approve', 'submitted', 'approved', p_actor,
           v_days, v_min, v_rate, v_amount);
 
-  -- 控え：番号はその締めで何回目の承認か（無効にした控えも数える）。請求日は日本時間の今日、期限は翌月末
+  -- 控え：seq はその締めで何回目の承認か（無効にした控えも数える）。請求日は日本時間の今日、期限は翌月末
+  --   番号は初回 YYYYMM-001、再承認は YYYYMM-001-<seq>（例 202612-001-2）
   SELECT coalesce(max(s.seq), 0) + 1 INTO v_seq
   FROM public.kintai_invoice_snapshot s
   WHERE s.closing_id = v_row.id;
-  v_no    := to_char(p_month, 'YYYYMM') || '-' || lpad(v_seq::text, greatest(3, length(v_seq::text)), '0');
+  v_no    := to_char(p_month, 'YYYYMM') || '-001' || CASE WHEN v_seq > 1 THEN '-' || v_seq::text ELSE '' END;
   v_issue := (now() AT TIME ZONE 'Asia/Tokyo')::date;
   v_due   := (p_month + interval '2 month')::date - 1;
 
@@ -1521,7 +1522,8 @@ COMMIT;
 -- ============================================================
 -- 17. 請求書の控え（承認の時点で作る）
 --     ・承認（14. の private.kintai_closing_approve）が 1 回ごとに public.kintai_invoice_snapshot に 1 行入れる
---         番号 invoice_no  締めの月の YYYYMM ＋ '-' ＋ その締めで何回目の承認か（3 桁。再承認で 002）。本人ごとに重ならない
+--         番号 invoice_no  初回は締めの月の YYYYMM-001、再承認は YYYYMM-001-<その締めで何回目の承認か>（例 202612-001-2）。
+--                          本人ごとに重ならない
 --         請求日 issue_date 承認した日（日本時間）。支払期限 due_date 締めの月の翌月末
 --         金額の列（業務委託費・課税小計・非課税小計・消費税・合計・源泉の対象額・源泉徴収税額・差引）と、
 --         全部の中身 data（jsonb。private.kintai_invoice_build の結果 ＋ 番号・請求日・期限）
@@ -1538,12 +1540,16 @@ COMMIT;
 --         源泉徴収税額 = floor(対象額 × 1021 ÷ 10000)。差引 = 合計 − 源泉徴収税額
 --         対象額が 0 は通す。マイナス・1,000,000 円超は checks に印を付け、承認の関数が止める
 --         請求先・発行者・振込先が空でも止めない（checks.missing に項目名）。備考が空なら画面の既定の文
+--     ・再承認（その月に無効の控えがある）は、備考の先頭に直前の控えの請求日・番号で
+--       「本書は、2027年1月5日付 請求書No.202612-001 の修正版です。」と改行を入れ、data.revision に
+--       { of_invoice_no, of_issue_date } を入れる（初回はどちらもない）。画面はファイル名の末尾に「_修正版」を付ける
 --     ・管理者は承認の前に public.preview_kintai_invoice(p_user_id, p_month) で見込みを見る（保存しない）
 --     ・RLS：本人と管理者が読める。authenticated は SELECT だけ（書くのは承認・差し戻しの関数だけ）
 --     ・承認済の 2026年11月分（17. より前の承認）には控えがない
 --     ・エラーの名前: invoice_withholding_negative（55000）・invoice_withholding_over_limit（55000）
 --     既存環境への初回反映・確認・戻し方は
---     supabase/migrations/20261209_kintai_invoice_snapshot.sql を参照
+--     supabase/migrations/20261209_kintai_invoice_snapshot.sql と
+--     supabase/migrations/20261217_kintai_invoice_revision.sql（番号の枝番・修正版の文）を参照
 -- ============================================================
 BEGIN;
 
@@ -1596,9 +1602,9 @@ CREATE INDEX IF NOT EXISTS kintai_invoice_snapshot_user_month_idx
 COMMENT ON TABLE public.kintai_invoice_snapshot IS
   '請求書の控え（承認 1 回につき 1 行）。承認の関数が入れ、差し戻しの関数が voided_at を入れる。画面からは読むだけ';
 COMMENT ON COLUMN public.kintai_invoice_snapshot.seq IS
-  'その締めで何回目の承認か（1 から）。請求書番号の末尾の 3 桁';
+  'その締めで何回目の承認か（1 から）。2 以上は請求書番号の枝番';
 COMMENT ON COLUMN public.kintai_invoice_snapshot.invoice_no IS
-  '請求書番号（締めの月の YYYYMM-seq 3 桁）。本人ごとに重ならない';
+  '請求書番号（初回は締めの月の YYYYMM-001、再承認は YYYYMM-001-<seq>）。本人ごとに重ならない';
 COMMENT ON COLUMN public.kintai_invoice_snapshot.issue_date IS
   '請求日（承認した日。日本時間）';
 COMMENT ON COLUMN public.kintai_invoice_snapshot.due_date IS
@@ -1608,7 +1614,7 @@ COMMENT ON COLUMN public.kintai_invoice_snapshot.withholding_base IS
 COMMENT ON COLUMN public.kintai_invoice_snapshot.billed IS
   '差引ご請求金額（total − withholding_tax）';
 COMMENT ON COLUMN public.kintai_invoice_snapshot.data IS
-  '控えの全部の中身（請求先・発行者・振込先・備考・税の設定・業務委託費・明細・計算結果・注意）。private.kintai_invoice_build の結果に番号・請求日・期限を足したもの';
+  '控えの全部の中身（請求先・発行者・振込先・備考・税の設定・業務委託費・明細・計算結果・注意。再承認は revision も）。private.kintai_invoice_build の結果に番号・請求日・期限を足したもの';
 COMMENT ON COLUMN public.kintai_invoice_snapshot.voided_at IS
   '差し戻しで無効にした日時（有効な控えは NULL）';
 
@@ -1658,6 +1664,8 @@ DECLARE
   v_base         bigint;
   v_wtax         bigint;
   v_missing      text[];
+  v_prev_no      text;
+  v_prev_issue   date;
 BEGIN
   SELECT * INTO p FROM public.profiles pr WHERE pr.id = p_user_id;
 
@@ -1666,6 +1674,21 @@ BEGIN
   v_wh           := coalesce(p.inv_withholding, false);
   v_note         := CASE WHEN nullif(btrim(p.inv_note), '') IS NULL THEN c_note_default ELSE p.inv_note END;
   v_work         := (p_work_min::bigint * p_rate) / 60;   -- 承認の金額と同じ（どちらも 0 以上なので切り捨て）
+
+  -- 再承認：その月の無効の控えのうち seq が一番大きいもの（＝直前の請求書）の番号・請求日で、
+  --   備考の先頭に修正版の文を入れる（文と備考の間は改行。備考が空なら既定の文の前に入る）
+  --   承認は差し戻しのあと（有効な控えがない状態）で呼ばれる。初回は無効の控えがないので今までと同じ
+  SELECT s.invoice_no, s.issue_date INTO v_prev_no, v_prev_issue
+  FROM public.kintai_invoice_snapshot s
+  WHERE s.user_id = p_user_id AND s.month = p_month AND s.voided_at IS NOT NULL
+  ORDER BY s.seq DESC
+  LIMIT 1;
+  IF v_prev_no IS NOT NULL THEN
+    v_note := '本書は、' || extract(year FROM v_prev_issue)::integer::text || '年'
+              || extract(month FROM v_prev_issue)::integer::text || '月'
+              || extract(day FROM v_prev_issue)::integer::text || '日付 請求書No.'
+              || v_prev_no || ' の修正版です。' || E'\n' || v_note;
+  END IF;
 
   -- 明細（並び順の順）
   WITH i AS (
@@ -1772,7 +1795,9 @@ BEGIN
       'note_default',           nullif(btrim(p.inv_note), '') IS NULL,
       'withholding_negative',   v_base < 0,
       'withholding_over_limit', v_base > c_wh_limit)
-  );
+  ) || CASE WHEN v_prev_no IS NULL THEN '{}'::jsonb   -- 初回は revision を入れない（今までと同じ jsonb）
+           ELSE jsonb_build_object('revision', jsonb_build_object(
+                  'of_invoice_no', v_prev_no, 'of_issue_date', v_prev_issue)) END;
 END;
 $$;
 

@@ -2035,6 +2035,14 @@ ${escHtml(r.memo || '')}</textarea></td>
       lines.push([`${head}：合計 ${fmtYen(t.total)}` + (d.withholding
         ? `・源泉徴収税額 ${fmtYen(t.withholding_tax)}（対象額 ${fmtYen(t.withholding_base)}）・差引 ${fmtYen(t.billed)}`
         : '（源泉徴収なし）'), '']);
+      // 再承認：承認の関数が、直前の控えの番号・請求日を revision に入れる（初回はない）
+      const rv = d.revision;
+      if (rv?.of_invoice_no) {
+        const rvDate = String(rv.of_issue_date || '').replace(/-/g, '/');
+        lines.push([inv.kind === 'snapshot'
+          ? `修正版（請求書No.${rv.of_invoice_no}・${rvDate} を置き換え）`
+          : `再承認の請求書です（請求書No.${rv.of_invoice_no}・${rvDate} の修正版になります）`, '']);
+      }
       if (d.withholding) {
         const ex = (d.items || []).filter(i => !i.withholding_target);
         lines.push(['源泉の対象外の行：' + (ex.length
@@ -3847,6 +3855,8 @@ ${escHtml(r.memo || '')}</textarea></td>
       accountNo: s(bank.account_no), accountName: s(bank.account_name),
       withholding: snap.withholding === true, withholdingTax: Number(snap.withholding_tax), billed: Number(snap.billed),
       withholdingRateBp: Number(d.withholding_rate_bp) || 1021,
+      // 再承認の控え（直前の控えの番号が入っている）は、ファイル名の末尾に「_修正版」
+      revision: !!(d.revision && d.revision.of_invoice_no),
       notices: missing.length ? [`未設定の項目：${missing.join('、')}`] : [],
     };
   }
@@ -3875,6 +3885,8 @@ ${escHtml(r.memo || '')}</textarea></td>
       bank, branch, branchNo, accountType, accountNo, accountName,
       // 源泉徴収（控えから出すときだけ。withholdingRateBp は 1 万分の 1：1021 → 10.21%）
       withholding = false, withholdingTax = 0, billed = 0, withholdingRateBp = 1021,
+      // 再承認の控えから出すとき true（ファイル名の末尾に「_修正版」）
+      revision = false,
       // 窓の上の帯に出す案内（印刷には出ない）
       notices = [] }) {
 
@@ -3889,7 +3901,7 @@ ${escHtml(r.memo || '')}</textarea></td>
 
     const _fromDate = from ? new Date(from) : new Date(invDate || Date.now());
     const _issuerCompact = issuer.replace(/[ 　]/g, '');
-    const _pdfTitle = `【${_issuerCompact}】${_fromDate.getFullYear()}年${_fromDate.getMonth()+1}月分御請求書_${client}御中`;
+    const _pdfTitle = `【${_issuerCompact}】${_fromDate.getFullYear()}年${_fromDate.getMonth()+1}月分御請求書_${client}御中${revision ? '_修正版' : ''}`;
 
     // 消費税の行はいつも出す。課税小計が 0 のときは「消費税（0%）」
     const taxLabelRate = Number(taxableSubtotal) === 0 ? 0 : taxRate;
